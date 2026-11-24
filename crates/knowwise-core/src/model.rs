@@ -17,7 +17,7 @@ pub const CAT_SCHEMA: &str = "knowwise.cat/v1";
 /// `knowwise.formats/v1`
 pub const FORMATS_SCHEMA: &str = "knowwise.formats/v1";
 
-pub const INDEX_FORMAT: u32 = 2;
+pub const INDEX_FORMAT: u32 = 3;
 pub const TOKENIZER_ID: &str = "en-v1";
 /// Kept in the config fingerprint for compatibility. Blocks are packed up to
 /// [`CHUNK_MAX_TOKENS`] within a container; there is no lower bound.

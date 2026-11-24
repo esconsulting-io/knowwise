@@ -428,3 +428,63 @@ fn snippets_contain_a_match_deep_in_a_chunk() {
     assert_eq!(hit.highlights.len(), 1);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn type_and_path_filters_run_inside_the_query_without_changing_scores() {
+    let root = temp_dir("filters");
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::write(
+        root.join("docs").join("a.md"),
+        "# Plan\n\nbudget review notes\n",
+    )
+    .unwrap();
+    fs::write(root.join("b.txt"), "budget review for the quarter\n").unwrap();
+    fs::write(root.join("c.txt"), "unrelated text\n").unwrap();
+    let index = build(&root, UpdateOptions::default());
+    let all = search_disabled(&index, "budget");
+    assert_eq!(all.total_hits, 2);
+
+    let mut request = SearchRequest::new("budget");
+    request.refresh = RefreshMode::Disabled;
+    request.types = vec![knowwise_core::DocType::Text];
+    let typed = index.search(&request).unwrap();
+    assert_eq!(typed.total_hits, 1);
+    assert_eq!(typed.hits[0].path, "b.txt");
+    let unfiltered = all.hits.iter().find(|h| h.path == "b.txt").unwrap();
+    assert_eq!(typed.hits[0].score, unfiltered.score);
+
+    let mut request = SearchRequest::new("budget");
+    request.refresh = RefreshMode::Disabled;
+    request.path_globs = vec!["docs/*".into()];
+    let globbed = index.search(&request).unwrap();
+    assert_eq!(globbed.total_hits, 1);
+    assert_eq!(globbed.hits[0].path, "docs/a.md");
+
+    request.path_globs = vec!["nothing/*".into()];
+    assert_eq!(index.search(&request).unwrap().total_hits, 0);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn many_incremental_updates_keep_search_correct() {
+    let root = temp_dir("segments");
+    for i in 0..5 {
+        fs::write(
+            root.join(format!("f{i}.txt")),
+            format!("file {i} mentions kestrel\n"),
+        )
+        .unwrap();
+    }
+    let index = build(&root, UpdateOptions::default());
+    for round in 0..12 {
+        write_later(
+            &root.join(format!("f{}.txt", round % 5)),
+            &format!("round {round} kestrel update\n"),
+        );
+        index.update(&index.saved_options()).unwrap();
+    }
+    let hits = search_disabled(&index, "kestrel");
+    assert_eq!(hits.total_hits, 5);
+    assert_eq!(search_disabled(&index, "round").total_hits, 5);
+    let _ = fs::remove_dir_all(&root);
+}

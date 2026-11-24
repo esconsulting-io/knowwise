@@ -9,10 +9,12 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, TermQuery};
+use tantivy::query::{
+    BooleanQuery, BoostQuery, ConstScoreQuery, Occur, Query, TermQuery, TermSetQuery,
+};
 use tantivy::schema::{
-    IndexRecordOption, NumericOptions, Schema, TextFieldIndexing, TextOptions, Value, INDEXED,
-    STORED, STRING,
+    IndexRecordOption, NumericOptions, Schema, TextFieldIndexing, TextOptions, Value, FAST,
+    INDEXED, STORED, STRING,
 };
 use tantivy::{IndexReader, IndexWriter, TantivyDocument, Term};
 
@@ -29,6 +31,8 @@ use crate::tokenize;
 
 const HIT_CAP: usize = 10_000;
 const BATCH: usize = 32;
+/// Above this many segments an update merges them all into one.
+const MAX_SEGMENTS: usize = 8;
 
 struct Fields {
     body: tantivy::schema::Field,
@@ -285,6 +289,7 @@ impl Index {
         } else {
             store::load_manifest(&self.index_dir).unwrap_or_default()
         };
+        let initial_build = manifest.docs.is_empty();
         let walked = discover::walk(&self.root, Some(&self.index_dir), &opts);
         let mut report = empty_report(&self.root, &self.index_dir, rebuilt, opts.dry_run);
         for (path, msg) in &walked.errors {
@@ -424,7 +429,7 @@ impl Index {
                             cand.rel_path.clone(),
                             store::DocMeta {
                                 doc_id: content_id(&cand.rel_path),
-                                content_hash: hash_candidate(&cand).unwrap_or_default(),
+                                content_hash: fail.content_hash.clone().unwrap_or_default(),
                                 size: cand.size,
                                 mtime_ns: cand.mtime_ns,
                                 doc_type: fail.doc_type.unwrap_or_else(|| "text".into()),
@@ -446,7 +451,10 @@ impl Index {
         let committed = if opts.dry_run {
             to_add.len()
         } else {
-            self.commit_changes(&delete_ids, &to_add, &opts)?
+            // A first build or rebuild is merged fully so its segment layout
+            // (and so its scores) do not depend on batch timing.
+            let full = rebuilt || initial_build;
+            self.commit_changes(&delete_ids, &to_add, &opts, full)?
         };
 
         for path in &pending_delete {
@@ -804,129 +812,157 @@ impl Index {
         Ok(())
     }
 
+    /// A clone of the open tantivy index. The handle is an `Arc`, so callers
+    /// work without holding the mutex: a long commit does not block search.
+    fn current_index(&self) -> Result<tantivy::Index> {
+        self.tantivy
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| Error::internal("index closed"))
+    }
+
+    fn current_reader(&self) -> Result<IndexReader> {
+        self.reader
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| Error::internal("reader closed"))
+    }
+
     fn collect_hits(
         &self,
         request: &SearchRequest,
         manifest: &Manifest,
     ) -> Result<(Vec<String>, Vec<Hit>, u64)> {
-        let index = self.tantivy.lock().unwrap();
-        let index = index
-            .as_ref()
-            .ok_or_else(|| Error::internal("index closed"))?;
-        let terms = tokenize::analyze(index, TOKENIZER_ID, &request.query);
+        let index = self.current_index()?;
+        let terms = tokenize::analyze(&index, TOKENIZER_ID, &request.query);
         if terms.is_empty() {
             return Ok((terms, Vec::new(), 0));
         }
-        let path_terms = tokenize::analyze(index, "path_v1", &request.query);
-        let query = build_query(&self.fields, &terms, &path_terms);
-        let reader = self.reader.lock().unwrap();
-        let reader = reader
-            .as_ref()
-            .ok_or_else(|| Error::internal("reader closed"))?;
-        let searcher = reader.searcher();
+        let path_terms = tokenize::analyze(&index, "path_v1", &request.query);
+        let by_id: HashMap<&str, (&String, &DocMeta)> = manifest
+            .docs
+            .iter()
+            .map(|(path, meta)| (meta.doc_id.as_str(), (path, meta)))
+            .collect();
+        // Type and path filters become a doc-id set inside the query, so the
+        // candidate cap applies to matching documents only.
+        let globs = compile_globs(&request.path_globs)?;
+        let filter = if request.types.is_empty() && globs.is_none() {
+            None
+        } else {
+            let allowed: Vec<Term> = manifest
+                .docs
+                .iter()
+                .filter(|(_, meta)| meta.chunks > 0)
+                .filter(|(_, meta)| {
+                    request.types.is_empty()
+                        || DocType::parse(&meta.doc_type)
+                            .is_some_and(|t| request.types.contains(&t))
+                })
+                .filter(|(path, _)| {
+                    globs
+                        .as_ref()
+                        .is_none_or(|g| g.is_match(Path::new(String::as_str(path))))
+                })
+                .map(|(_, meta)| Term::from_field_text(self.fields.doc_id, &meta.doc_id))
+                .collect();
+            if allowed.is_empty() {
+                return Ok((terms, Vec::new(), 0));
+            }
+            Some(allowed)
+        };
+        let query = build_query(&self.fields, &terms, &path_terms, filter);
+        let searcher = self.current_reader()?.searcher();
         let top = searcher
             .search(&query, &TopDocs::with_limit(HIT_CAP).order_by_score())
             .map_err(tv)?;
-        let globs = compile_globs(&request.path_globs)?;
-        let mut rows: Vec<Row> = Vec::new();
+
+        // Candidates are checked against the manifest with fast fields. Stored
+        // documents (chunk text, locators) are loaded only for the returned page.
+        let mut columns: HashMap<u32, FastColumns> = HashMap::new();
+        let mut rows: Vec<HitCandidate> = Vec::new();
         for (score, addr) in top {
-            let doc: TantivyDocument = searcher.doc(addr).map_err(tv)?;
-            let doc_id = text_of(&doc, self.fields.doc_id);
-            let path = text_of(&doc, self.fields.path);
-            let chunk_ord = u64_of(&doc, self.fields.chunk_ord);
-            let Some(meta) = manifest.docs.get(&path) else {
+            let cols = match columns.entry(addr.segment_ord) {
+                std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+                std::collections::hash_map::Entry::Vacant(slot) => slot.insert(FastColumns::open(
+                    searcher.segment_reader(addr.segment_ord),
+                )?),
+            };
+            let doc_id = str_at(&cols.doc_id, addr.doc_id);
+            let Some((path, meta)) = by_id.get(doc_id.as_str()) else {
                 continue;
             };
+            let chunk_ord = cols.chunk_ord.first(addr.doc_id).unwrap_or(u64::MAX);
             // The path-derived doc_id is the same across versions of a file,
             // so the content hash pins the hit to the version in the manifest.
-            if meta.doc_id != doc_id
-                || meta.content_hash != text_of(&doc, self.fields.content_hash)
-                || chunk_ord >= meta.chunks as u64
+            if chunk_ord >= meta.chunks as u64
+                || str_at(&cols.content_hash, addr.doc_id) != meta.content_hash
             {
                 continue;
             }
-            if !request.types.is_empty()
-                && DocType::parse(&text_of(&doc, self.fields.doc_type))
-                    .map(|t| !request.types.contains(&t))
-                    .unwrap_or(true)
-            {
-                continue;
-            }
-            if let Some(globs) = &globs {
-                if !globs.is_match(Path::new(&path)) {
-                    continue;
-                }
-            }
-            rows.push(Row {
+            rows.push(HitCandidate {
                 score,
-                path,
-                doc_id,
-                doc_type: text_of(&doc, self.fields.doc_type),
-                title: text_of(&doc, self.fields.title),
-                chunk_text: text_of(&doc, self.fields.chunk_text),
-                locator_json: text_of(&doc, self.fields.locator),
+                addr,
+                path: String::as_str(path),
+                meta,
                 chunk_ord,
-                text_line_start: u64_of(&doc, self.fields.text_line_start) as u32,
-                text_line_end: u64_of(&doc, self.fields.text_line_end) as u32,
-                best_effort: u64_of(&doc, self.fields.best_effort) != 0,
-                line_map: text_of(&doc, self.fields.line_map),
             });
         }
-        let _ = (&reader, &index);
         rows.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
-                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.path.cmp(b.path))
                 .then_with(|| a.chunk_ord.cmp(&b.chunk_ord))
         });
-        let mut counts: HashMap<String, u32> = HashMap::new();
+        let mut counts: HashMap<&str, u32> = HashMap::new();
         for row in &rows {
-            *counts.entry(row.path.clone()).or_insert(0) += 1;
+            *counts.entry(row.path).or_insert(0) += 1;
         }
         if request.dedupe_docs {
             let mut seen = std::collections::HashSet::new();
-            rows.retain(|row| seen.insert(row.path.clone()));
+            rows.retain(|row| seen.insert(row.path));
         }
         let total = rows.len() as u64;
         let start = request.offset.min(rows.len());
         let end = start.saturating_add(request.limit).min(rows.len());
         let mut hits = Vec::new();
         for (i, row) in rows[start..end].iter().enumerate() {
-            let locator: Locator =
-                serde_json::from_str(&row.locator_json).unwrap_or(Locator::Text {
+            let doc: TantivyDocument = searcher.doc(row.addr).map_err(tv)?;
+            let chunk_text = text_of(&doc, self.fields.chunk_text);
+            let text_line_start = u64_of(&doc, self.fields.text_line_start) as u32;
+            let text_line_end = u64_of(&doc, self.fields.text_line_end) as u32;
+            let locator: Locator = serde_json::from_str(&text_of(&doc, self.fields.locator))
+                .unwrap_or(Locator::Text {
                     line_start: 1,
                     line_end: 1,
                 });
-            let lines: Vec<&str> = if row.chunk_text.is_empty() {
+            let lines: Vec<&str> = if chunk_text.is_empty() {
                 Vec::new()
             } else {
-                row.chunk_text.split('\n').collect()
+                chunk_text.split('\n').collect()
             };
             let term_hits = line_term_hits(&lines, &terms);
             let (ws, we) = crate::chunk::best_line_window(&lines, &term_hits, 5);
-            let window_start = row.text_line_start.saturating_add(ws as u32 - 1);
-            let window_end = row
-                .text_line_start
+            let window_start = text_line_start.saturating_add(ws as u32 - 1);
+            let window_end = text_line_start
                 .saturating_add(we as u32 - 1)
-                .min(row.text_line_end.max(row.text_line_start));
+                .min(text_line_end.max(text_line_start));
             let line_map: Vec<crate::chunk::LineSpan> =
-                serde_json::from_str(&row.line_map).unwrap_or_default();
+                serde_json::from_str(&text_of(&doc, self.fields.line_map)).unwrap_or_default();
             let locator = narrow_locator(&locator, &line_map, ws as u32, we as u32);
             let (snippet, highlights) =
-                snippet_and_highlights(&row.chunk_text, &terms, request.snippet);
-            let others = counts
-                .get(&row.path)
-                .copied()
-                .unwrap_or(1)
-                .saturating_sub(1);
+                snippet_and_highlights(&chunk_text, &terms, request.snippet);
+            let others = counts.get(row.path).copied().unwrap_or(1).saturating_sub(1);
             hits.push(Hit {
                 rank: (start + i + 1) as u32,
-                hit_id: hit_id(&row.doc_id, row.chunk_ord),
+                hit_id: hit_id(&row.meta.doc_id, row.chunk_ord),
                 score: row.score,
-                path: row.path.clone(),
-                doc_type: row.doc_type.clone(),
-                best_effort: row.best_effort,
-                title: row.title.clone(),
+                path: row.path.to_string(),
+                doc_type: row.meta.doc_type.clone(),
+                best_effort: u64_of(&doc, self.fields.best_effort) != 0,
+                title: text_of(&doc, self.fields.title),
                 locator,
                 text_lines: LineRange {
                     start: window_start,
@@ -1000,16 +1036,19 @@ impl Index {
     /// Apply deletes and adds to tantivy. Returns how many leading entries of
     /// `adds` reached a commit; the caller folds only those into the manifest.
     /// Each file's old chunks are deleted in the same commit as its new ones.
+    ///
+    /// Segments are merged by tantivy's log merge policy in the background.
+    /// A full merge runs only after a full build (`full_merge`) or when more
+    /// than `MAX_SEGMENTS` segments have piled up, so an incremental refresh
+    /// costs what changed, not the size of the index.
     fn commit_changes(
         &self,
         delete_ids: &[String],
         adds: &[Prepared],
         opts: &UpdateOptions,
+        full_merge: bool,
     ) -> Result<usize> {
-        let index_guard = self.tantivy.lock().unwrap();
-        let index = index_guard
-            .as_ref()
-            .ok_or_else(|| Error::internal("index closed"))?;
+        let index = self.current_index()?;
         let mut writer: IndexWriter<TantivyDocument> =
             index.writer_with_num_threads(1, 50_000_000).map_err(tv)?;
         for doc_id in delete_ids {
@@ -1038,12 +1077,10 @@ impl Index {
             writer.commit().map_err(tv)?;
         }
         let ids = index.searchable_segment_ids().map_err(tv)?;
-        if ids.len() > 1 {
+        if ids.len() > 1 && (full_merge || ids.len() > MAX_SEGMENTS) {
             writer.merge(&ids).wait().map_err(tv)?;
-            writer.wait_merging_threads().map_err(tv)?;
-        } else {
-            drop(writer);
         }
+        writer.wait_merging_threads().map_err(tv)?;
         Ok(committed)
     }
 
@@ -1075,19 +1112,48 @@ impl Index {
     }
 }
 
-struct Row {
+/// A search candidate that passed the manifest check.
+struct HitCandidate<'m> {
     score: f32,
-    path: String,
-    doc_id: String,
-    doc_type: String,
-    title: String,
-    chunk_text: String,
-    locator_json: String,
+    addr: tantivy::DocAddress,
+    path: &'m str,
+    meta: &'m DocMeta,
     chunk_ord: u64,
-    text_line_start: u32,
-    text_line_end: u32,
-    best_effort: bool,
-    line_map: String,
+}
+
+/// Fast-field columns of one segment.
+struct FastColumns {
+    doc_id: tantivy::columnar::StrColumn,
+    content_hash: tantivy::columnar::StrColumn,
+    chunk_ord: tantivy::columnar::Column<u64>,
+}
+
+impl FastColumns {
+    fn open(segment: &tantivy::SegmentReader) -> Result<Self> {
+        let fast = segment.fast_fields();
+        let missing = |name: &str| Error::IncompatibleIndex {
+            reason: format!("fast field {name} is missing"),
+        };
+        Ok(Self {
+            doc_id: fast
+                .str("doc_id")
+                .map_err(tv)?
+                .ok_or_else(|| missing("doc_id"))?,
+            content_hash: fast
+                .str("content_hash")
+                .map_err(tv)?
+                .ok_or_else(|| missing("content_hash"))?,
+            chunk_ord: fast.u64("chunk_ord").map_err(tv)?,
+        })
+    }
+}
+
+fn str_at(column: &tantivy::columnar::StrColumn, doc: tantivy::DocId) -> String {
+    let mut out = String::new();
+    if let Some(ord) = column.term_ords(doc).next() {
+        let _ = column.ord_to_str(ord, &mut out);
+    }
+    out
 }
 
 struct Prepared {
@@ -1103,6 +1169,8 @@ struct FileFail {
     reason: ReasonCode,
     detail: Option<String>,
     doc_type: Option<String>,
+    /// Set when the file was hashed before it failed, so it is not hashed again.
+    content_hash: Option<String>,
 }
 
 fn prepare_file(
@@ -1120,6 +1188,7 @@ fn prepare_file(
                 reason: ReasonCode::IoError,
                 detail: Some(err.to_string()),
                 doc_type: None,
+                content_hash: None,
             });
         }
     };
@@ -1131,6 +1200,7 @@ fn prepare_file(
                     reason: ReasonCode::Unsupported,
                     detail: Some("filtered".into()),
                     doc_type: Some(kind.as_str().to_string()),
+                    content_hash: Some(hash.clone()),
                 });
             }
         }
@@ -1175,6 +1245,7 @@ fn prepare_file(
             reason,
             detail: extraction.detail,
             doc_type: Some(extraction.document.doc_type.as_str().to_string()),
+            content_hash: Some(hash),
         });
     }
     if opts.store_text {
@@ -1329,14 +1400,14 @@ fn build_schema() -> Schema {
     builder.add_text_field("body", indexed);
     builder.add_text_field("title", stored_text.clone());
     builder.add_text_field("path", path_opts);
-    builder.add_text_field("doc_id", STRING | STORED);
-    builder.add_text_field("content_hash", STRING | STORED);
+    builder.add_text_field("doc_id", STRING | STORED | FAST);
+    builder.add_text_field("content_hash", STRING | STORED | FAST);
     builder.add_text_field("doc_type", STRING | STORED);
     builder.add_text_field("chunk_text", STORED);
     builder.add_text_field("locator", STORED);
     builder.add_text_field("line_map", STORED);
     let number = NumericOptions::default().set_stored().set_indexed();
-    builder.add_u64_field("chunk_ord", number.clone());
+    builder.add_u64_field("chunk_ord", number.clone().set_fast());
     builder.add_u64_field("text_line_start", number.clone());
     builder.add_u64_field("text_line_end", number.clone());
     builder.add_u64_field("block_start", number.clone());
@@ -1370,7 +1441,12 @@ fn fields_of_checked(schema: &Schema) -> Option<Fields> {
     })
 }
 
-fn build_query(fields: &Fields, terms: &[String], path_terms: &[String]) -> BooleanQuery {
+fn build_query(
+    fields: &Fields,
+    terms: &[String],
+    path_terms: &[String],
+    allowed_docs: Option<Vec<Term>>,
+) -> BooleanQuery {
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     for term in terms {
         let body = TermQuery::new(
@@ -1400,7 +1476,16 @@ fn build_query(fields: &Fields, terms: &[String], path_terms: &[String]) -> Bool
             Box::new(BoostQuery::new(Box::new(path), 0.5)),
         ));
     }
-    BooleanQuery::new(clauses)
+    let scoring = BooleanQuery::new(clauses);
+    let Some(allowed) = allowed_docs else {
+        return scoring;
+    };
+    // The filter contributes no score, so BM25 values match an unfiltered search.
+    let filter = ConstScoreQuery::new(Box::new(TermSetQuery::new(allowed)), 0.0);
+    BooleanQuery::new(vec![
+        (Occur::Must, Box::new(scoring) as Box<dyn Query>),
+        (Occur::Must, Box::new(filter)),
+    ])
 }
 
 fn text_of(doc: &TantivyDocument, field: tantivy::schema::Field) -> String {

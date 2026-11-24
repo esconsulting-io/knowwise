@@ -26,3 +26,9 @@ python3 bench/madqa/run.py --dry-run --variant A
 ```
 
 The benchmark harness does not download MADQA. The command that does, and the command that scores a real split, are in [bench/madqa/README.md](bench/madqa/README.md).
+
+## MADQA
+
+[`bench-tools/madqa`](bench-tools/madqa/README.md) holds an agentic harness: `inkling-small` through OpenRouter, searching with `knowwise search` and reading with `knowwise cat`.
+
+**Status: not run.** There are no results yet. The harness is built and checked on `fixtures/corpus` (the agent searched, read a page, and answered correctly with the right citation), and the questions and the official scoring code download fine. The 800 source PDFs could not be fetched: DocumentCloud's hosts (`s3.documentcloud.org`, `assets.documentcloud.org`) answer automated requests from this environment with a Cloudflare 403 page. Once the PDFs are in `bench-tools/madqa/data/pdfs/`, the commands in that README produce the dev-split numbers, and this section is where they go.

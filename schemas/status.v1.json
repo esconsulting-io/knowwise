@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://knowwise.dev/schemas/status.v1.json",
+  "type": "object",
+  "required": ["schema", "index_root", "index_dir", "index_format", "tokenizer", "documents", "chunks", "by_type", "size_bytes", "skip_counts", "freshness"],
+  "properties": {
+    "schema": { "const": "knowwise.status/v1" },
+    "index_root": { "type": "string" },
+    "index_dir": { "type": "string" },
+    "index_format": { "type": "integer" },
+    "tokenizer": { "const": "en-v1" },
+    "documents": { "type": "integer" },
+    "chunks": { "type": "integer" },
+    "by_type": { "type": "object" },
+    "size_bytes": { "type": "integer" },
+    "last_run": { "type": "object" },
+    "skip_counts": { "type": "object" },
+    "freshness": {
+      "type": "object",
+      "required": ["stale", "files_added", "files_changed", "files_deleted"],
+      "properties": {
+        "stale": { "type": "boolean" },
+        "files_added": { "type": "integer" },
+        "files_changed": { "type": "integer" },
+        "files_deleted": { "type": "integer" }
+      }
+    }
+  }
+}

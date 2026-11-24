@@ -1,0 +1,22 @@
+name: fuzz
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo +nightly fuzz run html -- -max_total_time=20
+        working-directory: fuzz
+      - run: cargo +nightly fuzz run zip -- -max_total_time=20
+        working-directory: fuzz
+      - run: cargo +nightly fuzz run pdf -- -max_total_time=20
+        working-directory: fuzz
+      - run: cargo +nightly fuzz run cfb -- -max_total_time=20
+        working-directory: fuzz

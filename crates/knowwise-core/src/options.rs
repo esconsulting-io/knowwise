@@ -1,0 +1,330 @@
+//! Requests and options for the public entry points.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::model::{CancellationToken, ProgressFn};
+use crate::DocType;
+
+/// Where an index lives.
+#[derive(Debug, Clone)]
+pub enum IndexLocation {
+    /// Walk parents of `start` looking for `.knowwise/`, the way git finds `.git`.
+    Discover { start: PathBuf },
+    /// An explicit index directory. The indexed root is read from `root.json`.
+    Dir(PathBuf),
+}
+
+/// Options for [`crate::Index::create`].
+#[derive(Debug, Clone)]
+pub struct IndexOptions {
+    /// Override `<root>/.knowwise`. The directory is created.
+    pub index_dir: Option<PathBuf>,
+    pub threads: usize,
+}
+
+impl Default for IndexOptions {
+    fn default() -> Self {
+        Self {
+            index_dir: None,
+            threads: default_threads(),
+        }
+    }
+}
+
+impl IndexOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn index_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.index_dir = Some(dir.into());
+        self
+    }
+}
+
+/// What to do when the writer lock cannot be acquired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockFailure {
+    /// `up`: return [`crate::Error::Locked`].
+    Error,
+    /// `search`: keep the newest snapshot and report `skipped_locked`.
+    Skip,
+}
+
+/// Options for [`crate::Index::update`] (`knowwise up`).
+#[derive(Clone)]
+pub struct UpdateOptions {
+    pub rebuild: bool,
+    pub dry_run: bool,
+    pub max_file_size: u64,
+    pub types: Option<Vec<DocType>>,
+    pub include_comments: bool,
+    pub include_deletions: bool,
+    pub hidden: bool,
+    pub no_ignore: bool,
+    pub no_default_ignores: bool,
+    pub follow_symlinks: bool,
+    pub allow_outside_root: bool,
+    pub timeout_per_file: Duration,
+    pub no_auto_rebuild: bool,
+    pub store_text: bool,
+    /// Cap on decompressed bytes for one container (zip bomb defense).
+    pub memory_limit: u64,
+    pub threads: usize,
+    pub lock_timeout: Duration,
+    /// Stop starting new batches at this instant. `None` means no cap.
+    pub deadline: Option<Instant>,
+    pub cancel: CancellationToken,
+    pub progress: Option<ProgressFn>,
+    pub lock_failure: LockFailure,
+}
+
+impl std::fmt::Debug for UpdateOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateOptions")
+            .field("rebuild", &self.rebuild)
+            .field("dry_run", &self.dry_run)
+            .field("threads", &self.threads)
+            .field("max_file_size", &self.max_file_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for UpdateOptions {
+    fn default() -> Self {
+        Self {
+            rebuild: false,
+            dry_run: false,
+            max_file_size: 256 * 1024 * 1024,
+            types: None,
+            include_comments: false,
+            include_deletions: false,
+            hidden: false,
+            no_ignore: false,
+            no_default_ignores: false,
+            follow_symlinks: false,
+            allow_outside_root: false,
+            timeout_per_file: Duration::from_secs(30),
+            no_auto_rebuild: false,
+            store_text: true,
+            memory_limit: 64 * 1024 * 1024,
+            threads: default_threads(),
+            lock_timeout: Duration::from_secs(30),
+            deadline: None,
+            cancel: CancellationToken::new(),
+            progress: None,
+            lock_failure: LockFailure::Error,
+        }
+    }
+}
+
+/// How `search` treats a stale index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshMode {
+    /// Check, and if stale run one incremental update capped by `timeout`.
+    /// `timeout == 0` checks and does not update.
+    Auto { timeout: Duration },
+    /// Skip the check and the update. `stale` is reported as `null`.
+    Disabled,
+}
+
+/// Passed to [`crate::Index::refresh`].
+#[derive(Debug, Clone)]
+pub struct RefreshOptions {
+    pub timeout: Duration,
+    pub cancel: CancellationToken,
+    pub threads: usize,
+    pub no_auto_rebuild: bool,
+}
+
+impl Default for RefreshOptions {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(10),
+            cancel: CancellationToken::new(),
+            threads: default_threads(),
+            no_auto_rebuild: false,
+        }
+    }
+}
+
+/// Snippet bounding. The character and line modes are mutually exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnippetMode {
+    Chars(usize),
+    Lines(usize),
+    FullChunk,
+}
+
+/// A keyword search.
+#[derive(Debug, Clone)]
+pub struct SearchRequest {
+    pub query: String,
+    pub limit: usize,
+    pub offset: usize,
+    pub types: Vec<DocType>,
+    pub path_globs: Vec<String>,
+    pub snippet: SnippetMode,
+    pub dedupe_docs: bool,
+    pub explain: bool,
+    pub refresh: RefreshMode,
+    pub no_auto_rebuild: bool,
+    pub threads: usize,
+    pub cancel: CancellationToken,
+}
+
+impl SearchRequest {
+    /// Keywords, default limit 10, 240-character snippets, 10s auto-refresh.
+    pub fn new(query: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            limit: 10,
+            offset: 0,
+            types: Vec::new(),
+            path_globs: Vec::new(),
+            snippet: SnippetMode::Chars(240),
+            dedupe_docs: false,
+            explain: false,
+            refresh: RefreshMode::Auto {
+                timeout: Duration::from_secs(10),
+            },
+            no_auto_rebuild: false,
+            threads: default_threads(),
+            cancel: CancellationToken::new(),
+        }
+    }
+}
+
+/// Reference accepted by [`crate::Index::cat`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatRef {
+    HitId(String),
+    Path(String),
+    Located { path: String, spec: LocatorSpec },
+}
+
+/// A coarse locator typed by a person or an agent (`file.pdf#page=2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocatorSpec {
+    Line(u32),
+    Page(u32),
+    Paragraph(u32),
+    Slide(u32),
+}
+
+/// Options for [`crate::extract`].
+#[derive(Debug, Clone)]
+pub struct ExtractOptions {
+    pub include_comments: bool,
+    pub include_deletions: bool,
+    pub timeout_per_file: Duration,
+    pub memory_limit: u64,
+}
+
+impl Default for ExtractOptions {
+    fn default() -> Self {
+        Self {
+            include_comments: false,
+            include_deletions: false,
+            timeout_per_file: Duration::from_secs(30),
+            memory_limit: 64 * 1024 * 1024,
+        }
+    }
+}
+
+pub fn default_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
+pub fn parse_include(spec: &str) -> crate::Result<(bool, bool)> {
+    let mut comments = false;
+    let mut deletions = false;
+    for part in spec.split([',', ' ']).filter(|s| !s.is_empty()) {
+        match part {
+            "comments" => comments = true,
+            "deletions" => deletions = true,
+            other => {
+                return Err(crate::Error::invalid(format!(
+                    "unknown --include value `{other}` (expected comments, deletions)"
+                )));
+            }
+        }
+    }
+    Ok((comments, deletions))
+}
+
+pub fn parse_types(spec: &str) -> crate::Result<Vec<DocType>> {
+    let mut out = Vec::new();
+    for part in spec.split([',', ' ']).filter(|s| !s.is_empty()) {
+        let Some(t) = DocType::parse(part) else {
+            return Err(crate::Error::invalid(format!("unknown type `{part}`")));
+        };
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    Ok(out)
+}
+
+/// Parse `10`, `10s`, `500ms`, `2m`. A bare number is seconds.
+pub fn parse_duration(spec: &str) -> crate::Result<Duration> {
+    let spec = spec.trim();
+    let (num, unit) = if let Some(rest) = spec.strip_suffix("ms") {
+        (rest, "ms")
+    } else if let Some(rest) = spec.strip_suffix('s') {
+        (rest, "s")
+    } else if let Some(rest) = spec.strip_suffix('m') {
+        (rest, "m")
+    } else if let Some(rest) = spec.strip_suffix('h') {
+        (rest, "h")
+    } else {
+        (spec, "s")
+    };
+    let value: u64 = num.parse().map_err(|_| {
+        crate::Error::invalid(format!("invalid duration `{spec}` (try 10s, 500ms, 2m)"))
+    })?;
+    Ok(match unit {
+        "ms" => Duration::from_millis(value),
+        "s" => Duration::from_secs(value),
+        "m" => Duration::from_secs(value.saturating_mul(60)),
+        "h" => Duration::from_secs(value.saturating_mul(3600)),
+        _ => unreachable!(),
+    })
+}
+
+pub(crate) fn config_fingerprint(opts: &UpdateOptions) -> String {
+    let mut types: Vec<&str> = opts
+        .types
+        .as_ref()
+        .map(|t| t.iter().map(|d| d.as_str()).collect())
+        .unwrap_or_else(|| vec!["*"]);
+    types.sort_unstable();
+    let raw = format!(
+        "fmt={}|tok={}|min={}|max={}|comments={}|deletions={}|store={}|maxfile={}|mem={}|types={}",
+        crate::INDEX_FORMAT,
+        crate::TOKENIZER_ID,
+        crate::CHUNK_MIN_TOKENS,
+        crate::CHUNK_MAX_TOKENS,
+        opts.include_comments as u8,
+        opts.include_deletions as u8,
+        opts.store_text as u8,
+        opts.max_file_size,
+        opts.memory_limit,
+        types.join(",")
+    );
+    blake3::hash(raw.as_bytes()).to_hex().to_string()
+}
+
+#[allow(dead_code)]
+pub(crate) fn normalize_rel(path: &Path) -> String {
+    path.components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().replace('\\', "/")),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}

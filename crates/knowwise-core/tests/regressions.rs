@@ -1,0 +1,391 @@
+//! Regression tests for the review fixes: stored text round trips, refresh
+//! keeps `up` options, partial updates stay consistent, older formats rebuild,
+//! and untrusted paths stay inside the root.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use knowwise_core::{
+    CatRef, Error, Index, IndexLocation, IndexOptions, Locator, LocatorSpec, ReasonCode,
+    RefreshMode, RefreshStatus, SearchRequest, UpdateOptions,
+};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("kw-reg-{tag}-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    // Canonical, so comparisons with Index::root() hold on macOS (/private/var).
+    fs::canonicalize(&dir).unwrap()
+}
+
+fn build(root: &Path, opts: UpdateOptions) -> Index {
+    let index = Index::create(root, IndexOptions::default()).unwrap();
+    index.update(&opts).unwrap();
+    index
+}
+
+fn search_disabled(index: &Index, query: &str) -> knowwise_core::SearchResponse {
+    let mut request = SearchRequest::new(query);
+    request.refresh = RefreshMode::Disabled;
+    request.limit = 50;
+    index.search(&request).unwrap()
+}
+
+fn search_refresh(index: &Index, query: &str) -> knowwise_core::SearchResponse {
+    let mut request = SearchRequest::new(query);
+    request.refresh = RefreshMode::Auto {
+        timeout: Duration::from_secs(30),
+    };
+    request.limit = 50;
+    index.search(&request).unwrap()
+}
+
+/// Bump a file's mtime well past the stored one so a coarse clock cannot hide the edit.
+fn write_later(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(5);
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(later).unwrap();
+}
+
+#[test]
+fn cat_round_trips_hits_and_paths() {
+    let root = temp_dir("cat");
+    fs::write(
+        root.join("notes.txt"),
+        "The aggregate liability cap is one hundred dollars.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("guide.md"),
+        "# Setup\n\nInstall the widget first.\n",
+    )
+    .unwrap();
+    let index = build(&root, UpdateOptions::default());
+
+    let hits = search_disabled(&index, "liability");
+    let hit = &hits.hits[0];
+    let prefix = hit
+        .hit_id
+        .strip_prefix("h_")
+        .unwrap()
+        .split(':')
+        .next()
+        .unwrap();
+    assert_eq!(prefix.len(), 16, "hit ids carry 64 bits: {}", hit.hit_id);
+
+    let by_hit = index.cat(&CatRef::HitId(hit.hit_id.clone()), 0).unwrap();
+    assert!(
+        by_hit.markdown.contains("liability cap"),
+        "{}",
+        by_hit.markdown
+    );
+    let by_path = index.cat(&CatRef::Path("notes.txt".into()), 0).unwrap();
+    assert!(by_path.markdown.contains("one hundred dollars"));
+    let located = index
+        .cat(
+            &CatRef::Located {
+                path: "guide.md".into(),
+                spec: LocatorSpec::Line(3),
+            },
+            0,
+        )
+        .unwrap();
+    assert!(located.markdown.contains("widget"), "{}", located.markdown);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn refresh_keeps_the_options_up_was_given() {
+    let root = temp_dir("opts");
+    fs::write(
+        root.join("small.txt"),
+        "keep this small file about otters\n",
+    )
+    .unwrap();
+    fs::write(root.join("big.txt"), "otters ".repeat(400)).unwrap();
+    fs::write(root.join(".hidden.txt"), "hidden notes about otters\n").unwrap();
+    let opts = UpdateOptions {
+        max_file_size: 1000,
+        hidden: true,
+        ..UpdateOptions::default()
+    };
+    let index = build(&root, opts);
+    let before: Vec<String> = search_disabled(&index, "otters")
+        .hits
+        .into_iter()
+        .map(|h| h.path)
+        .collect();
+    assert!(before.contains(&".hidden.txt".to_string()), "{before:?}");
+    assert!(!before.contains(&"big.txt".to_string()), "{before:?}");
+
+    write_later(&root.join("small.txt"), "changed small file about otters\n");
+    let response = search_refresh(&index, "otters");
+    assert_eq!(response.refresh.status, RefreshStatus::Refreshed);
+    assert_eq!(response.refresh.files_changed, 1, "{:?}", response.refresh);
+    assert_eq!(response.refresh.files_added, 0, "{:?}", response.refresh);
+
+    let status = index.status().unwrap();
+    assert!(
+        !status.last_run.unwrap().rebuilt,
+        "refresh must not rebuild"
+    );
+    let saved = index.saved_options();
+    assert_eq!(saved.max_file_size, 1000);
+    assert!(saved.hidden);
+    let after: Vec<String> = response.hits.into_iter().map(|h| h.path).collect();
+    assert!(after.contains(&".hidden.txt".to_string()), "{after:?}");
+    assert!(!after.contains(&"big.txt".to_string()), "{after:?}");
+    assert!(!index.freshness().unwrap().stale);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_update_past_its_deadline_defers_and_stays_consistent() {
+    let root = temp_dir("deadline");
+    fs::write(root.join("a.txt"), "original walrus text\n").unwrap();
+    let index = build(&root, UpdateOptions::default());
+
+    write_later(&root.join("a.txt"), "replacement narwhal text\n");
+    let expired = UpdateOptions {
+        deadline: Some(Instant::now()),
+        ..index.saved_options()
+    };
+    index.update(&expired).unwrap();
+    // Nothing was extracted, so the old version is still the indexed one and
+    // the tree still reads as stale, to be picked up next time.
+    assert!(index.freshness().unwrap().stale);
+    let old = search_disabled(&index, "walrus");
+    assert_eq!(old.hits.len(), 1);
+    let cat = index
+        .cat(&CatRef::HitId(old.hits[0].hit_id.clone()), 0)
+        .unwrap();
+    assert!(cat.markdown.contains("walrus"));
+
+    index.update(&index.saved_options()).unwrap();
+    assert!(search_disabled(&index, "walrus").hits.is_empty());
+    assert_eq!(search_disabled(&index, "narwhal").hits.len(), 1);
+    assert!(!index.freshness().unwrap().stale);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_file_that_starts_failing_loses_its_old_chunks() {
+    let root = temp_dir("fail");
+    fs::write(root.join("doc.txt"), "unique pelican phrase\n").unwrap();
+    let index = build(&root, UpdateOptions::default());
+    assert_eq!(search_disabled(&index, "pelican").hits.len(), 1);
+    // Same path, now a broken PDF: extraction fails.
+    write_later(
+        &root.join("doc.txt"),
+        "%PDF-1.7\nnot really a pdf pelican\n",
+    );
+    index.update(&index.saved_options()).unwrap();
+    assert!(search_disabled(&index, "pelican").hits.is_empty());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn narrowed_locators_skip_blank_lines() {
+    let root = temp_dir("lines");
+    fs::write(root.join("g.txt"), "alpha\n\nbeta\n\ngamma\n").unwrap();
+    let index = build(&root, UpdateOptions::default());
+    let hit = &search_disabled(&index, "gamma").hits[0];
+    assert_eq!(
+        hit.locator,
+        Locator::Text {
+            line_start: 5,
+            line_end: 5
+        }
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn small_blocks_pack_up_to_512_tokens() {
+    let root = temp_dir("pack");
+    let body: String = (0..40)
+        .map(|i| format!("line {i} has five words\n"))
+        .collect();
+    fs::write(root.join("many.txt"), body).unwrap();
+    let index = build(&root, UpdateOptions::default());
+    assert_eq!(index.status().unwrap().chunks, 1);
+    let hit = &search_disabled(&index, "39").hits[0];
+    assert_eq!(
+        hit.locator,
+        Locator::Text {
+            line_start: 40,
+            line_end: 40
+        }
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_older_format_is_rebuilt_by_up_not_refused() {
+    let root = temp_dir("oldfmt");
+    fs::write(root.join("a.txt"), "heron facts\n").unwrap();
+    drop(build(&root, UpdateOptions::default()));
+    let version = root.join(".knowwise").join("VERSION");
+    let text = fs::read_to_string(&version).unwrap();
+    let old = text.replacen(
+        &format!("knowwise-index {}", knowwise_core::INDEX_FORMAT),
+        "knowwise-index 1",
+        1,
+    );
+    fs::write(&version, old).unwrap();
+
+    let index = Index::open(IndexLocation::Dir(root.join(".knowwise"))).unwrap();
+    let mut request = SearchRequest::new("heron");
+    request.refresh = RefreshMode::Disabled;
+    assert!(matches!(
+        index.search(&request),
+        Err(Error::IncompatibleIndex { .. })
+    ));
+    let report = index.update(&UpdateOptions::default()).unwrap();
+    assert!(report.rebuilt);
+    assert_eq!(search_disabled(&index, "heron").hits.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_discovered_index_uses_its_parent_not_root_json() {
+    let root = temp_dir("rootjson");
+    let elsewhere = temp_dir("rootjson-elsewhere");
+    fs::write(root.join("a.txt"), "ibis\n").unwrap();
+    drop(build(&root, UpdateOptions::default()));
+    let forged = serde_json::json!({ "root": elsewhere.display().to_string() });
+    fs::write(root.join(".knowwise").join("root.json"), forged.to_string()).unwrap();
+    let index = Index::open(IndexLocation::Discover {
+        start: root.join("a.txt"),
+    })
+    .unwrap();
+    assert_eq!(index.root(), root.as_path());
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&elsewhere);
+}
+
+#[test]
+fn index_dir_refuses_foreign_directories() {
+    let root = temp_dir("idxdir");
+    fs::write(root.join("a.txt"), "crane\n").unwrap();
+    let foreign = temp_dir("idxdir-foreign");
+    fs::write(foreign.join(".gitignore"), "keep me\n").unwrap();
+    let err = Index::create(&root, IndexOptions::default().index_dir(&foreign));
+    assert!(matches!(err, Err(Error::InvalidRequest { .. })));
+    assert_eq!(
+        fs::read_to_string(foreign.join(".gitignore")).unwrap(),
+        "keep me\n"
+    );
+    let err = Index::create(&root, IndexOptions::default().index_dir(&root));
+    assert!(matches!(err, Err(Error::InvalidRequest { .. })));
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&foreign);
+}
+
+#[test]
+fn secrets_match_case_insensitively_and_through_parent_directories() {
+    let root = temp_dir("secrets");
+    fs::write(
+        root.join("SERVER.KEY"),
+        "-----BEGIN PRIVATE KEY----- osprey\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".env")).unwrap();
+    fs::write(root.join(".env").join("notes.txt"), "osprey token\n").unwrap();
+    fs::write(root.join("plain.txt"), "osprey sighting\n").unwrap();
+    let index = Index::create(&root, IndexOptions::default()).unwrap();
+    let report = index
+        .update(&UpdateOptions {
+            hidden: true,
+            ..UpdateOptions::default()
+        })
+        .unwrap();
+    let secrets: Vec<&str> = report
+        .outcomes
+        .iter()
+        .filter(|o| o.reason == ReasonCode::IgnoredSecret)
+        .map(|o| o.path.as_str())
+        .collect();
+    assert!(secrets.contains(&"SERVER.KEY"), "{secrets:?}");
+    assert!(secrets.contains(&".env/notes.txt"), "{secrets:?}");
+    let found: Vec<String> = search_disabled(&index, "osprey")
+        .hits
+        .into_iter()
+        .map(|h| h.path)
+        .collect();
+    assert_eq!(found, vec!["plain.txt".to_string()]);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn extract_file_stays_inside_the_root() {
+    let root = temp_dir("confine");
+    let outside = temp_dir("confine-outside");
+    fs::write(outside.join("secret.txt"), "outside data\n").unwrap();
+    fs::write(root.join("ok.txt"), "inside data\n").unwrap();
+    fs::write(root.join(".env"), "TOKEN=1\n").unwrap();
+    fs::create_dir_all(root.join("node_modules").join("pkg")).unwrap();
+    fs::write(root.join("node_modules").join("pkg").join("x.txt"), "dep\n").unwrap();
+    let index = build(&root, UpdateOptions::default());
+
+    let doc = index.extract_file("ok.txt").unwrap();
+    assert!(doc.blocks.iter().any(|b| b.text.contains("inside data")));
+
+    let refused = |path: &str| {
+        assert!(
+            matches!(index.extract_file(path), Err(Error::InvalidRequest { .. })),
+            "{path} should be refused"
+        );
+    };
+    refused(outside.join("secret.txt").to_str().unwrap());
+    refused(&format!(
+        "../{}/secret.txt",
+        outside.file_name().unwrap().to_str().unwrap()
+    ));
+    refused(".env");
+    refused("node_modules/pkg/x.txt");
+    refused(".knowwise/VERSION");
+    refused(".");
+    refused("missing.txt");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("link.txt")).unwrap();
+        refused("link.txt");
+    }
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[cfg(unix)]
+#[test]
+fn followed_symlinks_outside_the_root_are_pruned() {
+    let root = temp_dir("prune");
+    let outside = temp_dir("prune-outside");
+    fs::write(outside.join("far.txt"), "faraway egret\n").unwrap();
+    fs::write(root.join("near.txt"), "nearby egret\n").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("away")).unwrap();
+    let index = Index::create(&root, IndexOptions::default()).unwrap();
+    let report = index
+        .update(&UpdateOptions {
+            follow_symlinks: true,
+            ..UpdateOptions::default()
+        })
+        .unwrap();
+    assert!(report
+        .outcomes
+        .iter()
+        .any(|o| o.path == "away" && o.reason == ReasonCode::OutsideRoot));
+    let found: Vec<String> = search_disabled(&index, "egret")
+        .hits
+        .into_iter()
+        .map(|h| h.path)
+        .collect();
+    assert_eq!(found, vec!["near.txt".to_string()]);
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside);
+}

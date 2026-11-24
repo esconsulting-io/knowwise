@@ -4,8 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use knowwise_core::{
-    CatRef, ExtractOptions, Index, IndexOptions, LocatorSpec, RefreshMode, SearchRequest,
-    SnippetMode, UpdateOptions,
+    CatRef, Index, IndexOptions, LocatorSpec, RefreshMode, SearchRequest, SnippetMode,
 };
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::schemars::JsonSchema;
@@ -46,6 +45,8 @@ struct CatParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ExtractParams {
+    /// A file inside the indexed folder, relative to its root (a hit's `path`
+    /// works as is). Paths outside the folder and secret files are refused.
     path: String,
 }
 
@@ -109,15 +110,17 @@ impl KnowWiseServer {
 
     #[tool(
         name = "extract",
-        description = "Extract one file to the KnowWise document model without using the index."
+        description = "Extract one file inside the indexed folder to the KnowWise document model. The path is relative to the folder root. Files outside the folder, secret files, and ignored directories are refused."
     )]
     async fn extract(
         &self,
         Parameters(params): Parameters<ExtractParams>,
     ) -> Result<Json<serde_json::Value>, ErrorData> {
+        let index = Arc::clone(&self.index);
         let path = params.path;
         let value = spawn_json(move || {
-            knowwise_core::extract(path, &ExtractOptions::default())
+            index
+                .extract_file(&path)
                 .map(|doc| serde_json::to_value(doc).unwrap_or(serde_json::Value::Null))
         })
         .await?;
@@ -149,10 +152,10 @@ impl KnowWiseServer {
     ) -> Result<Json<serde_json::Value>, ErrorData> {
         let index = Arc::clone(&self.index);
         let value = spawn_json(move || {
-            let opts = UpdateOptions {
-                rebuild: params.rebuild,
-                ..UpdateOptions::default()
-            };
+            // Keep the settings the index was built with (`up --include`,
+            // `--types`, walk flags). The defaults would rebuild it.
+            let mut opts = index.saved_options();
+            opts.rebuild = params.rebuild;
             index
                 .update(&opts)
                 .map(|report| serde_json::to_value(report).unwrap_or(serde_json::Value::Null))

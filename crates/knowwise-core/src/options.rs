@@ -119,6 +119,69 @@ impl Default for UpdateOptions {
     }
 }
 
+/// The subset of [`UpdateOptions`] that decides what an index contains. It is
+/// saved in the index directory by every update and reloaded by refresh,
+/// freshness checks and [`crate::Index::saved_options`], so a search-time
+/// refresh keeps the settings `up` was given instead of the defaults.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct SavedOptions {
+    pub max_file_size: u64,
+    pub types: Option<Vec<DocType>>,
+    pub include_comments: bool,
+    pub include_deletions: bool,
+    pub hidden: bool,
+    pub no_ignore: bool,
+    pub no_default_ignores: bool,
+    pub follow_symlinks: bool,
+    pub allow_outside_root: bool,
+    pub timeout_per_file_ms: u64,
+    pub store_text: bool,
+    pub memory_limit: u64,
+}
+
+impl Default for SavedOptions {
+    fn default() -> Self {
+        Self::from_update(&UpdateOptions::default())
+    }
+}
+
+impl SavedOptions {
+    pub fn from_update(opts: &UpdateOptions) -> Self {
+        Self {
+            max_file_size: opts.max_file_size,
+            types: opts.types.clone(),
+            include_comments: opts.include_comments,
+            include_deletions: opts.include_deletions,
+            hidden: opts.hidden,
+            no_ignore: opts.no_ignore,
+            no_default_ignores: opts.no_default_ignores,
+            follow_symlinks: opts.follow_symlinks,
+            allow_outside_root: opts.allow_outside_root,
+            timeout_per_file_ms: opts.timeout_per_file.as_millis().min(u64::MAX as u128) as u64,
+            store_text: opts.store_text,
+            memory_limit: opts.memory_limit,
+        }
+    }
+
+    /// Copy the saved content settings onto `opts`, keeping its run controls
+    /// (threads, deadline, lock behaviour, cancellation, progress).
+    pub fn apply_to(&self, opts: &mut UpdateOptions) {
+        opts.max_file_size = self.max_file_size;
+        opts.types = self.types.clone();
+        opts.include_comments = self.include_comments;
+        opts.include_deletions = self.include_deletions;
+        opts.hidden = self.hidden;
+        opts.no_ignore = self.no_ignore;
+        opts.no_default_ignores = self.no_default_ignores;
+        opts.follow_symlinks = self.follow_symlinks;
+        opts.allow_outside_root = self.allow_outside_root;
+        opts.timeout_per_file = Duration::from_millis(self.timeout_per_file_ms);
+        opts.store_text = self.store_text;
+        opts.memory_limit = self.memory_limit;
+    }
+}
+
 /// How `search` treats a stale index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshMode {

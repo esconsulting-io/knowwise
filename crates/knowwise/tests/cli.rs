@@ -254,3 +254,113 @@ fn copy_corpus(dst: &std::path::Path) {
     }
     rec(&corpus(), dst);
 }
+
+fn small_root(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("knowwise-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("notes.txt"),
+        "The aggregate liability cap is one hundred dollars.\n",
+    )
+    .unwrap();
+    std::fs::canonicalize(&dir).unwrap()
+}
+
+#[test]
+fn cat_prints_a_hit_and_a_path() {
+    let dir = small_root("cat");
+    assert!(run(&["up", dir.to_str().unwrap()]).status.success());
+    let root = dir.to_str().unwrap();
+    let search = run(&["--root", root, "--format", "json", "search", "liability"]);
+    assert_eq!(search.status.code(), Some(0));
+    let body: serde_json::Value = serde_json::from_slice(&search.stdout).unwrap();
+    let hit_id = body["hits"][0]["hit_id"].as_str().unwrap().to_string();
+    for reference in [hit_id.as_str(), "notes.txt", "notes.txt#line=1"] {
+        let out = run(&["--root", root, "--format", "human", "cat", reference]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "cat {reference}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("liability cap"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_extract_refuses_paths_outside_the_root() {
+    let dir = small_root("mcp-extract");
+    let outside = small_root("mcp-extract-outside");
+    std::fs::write(outside.join("private.txt"), "OUTSIDE-SECRET-MARKER\n").unwrap();
+    assert!(run(&["up", dir.to_str().unwrap()]).status.success());
+
+    let mut child = Command::new(bin())
+        .args(["--root", dir.to_str().unwrap(), "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    // Read on a thread so a hung server fails the test instead of hanging CI.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let response = |id: u64| -> serde_json::Value {
+        loop {
+            let line = rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("mcp server did not answer in 30s");
+            let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if value["id"] == id {
+                return value;
+            }
+        }
+    };
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-11-25","capabilities":{{}},"clientInfo":{{"name":"knowwise-test","version":"0"}}}}}}"#
+    )
+    .unwrap();
+    response(1);
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
+
+    let call = |stdin: &mut std::process::ChildStdin, id: u64, path: &str| {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "extract", "arguments": { "path": path } }
+        });
+        writeln!(stdin, "{request}").unwrap();
+    };
+    call(&mut stdin, 2, "notes.txt");
+    let inside = response(2);
+    assert!(inside.to_string().contains("liability cap"), "{inside}");
+
+    let outside_path = outside.join("private.txt");
+    call(&mut stdin, 3, outside_path.to_str().unwrap());
+    let refused = response(3);
+    assert!(
+        !refused.to_string().contains("OUTSIDE-SECRET-MARKER"),
+        "{refused}"
+    );
+    assert!(refused.to_string().contains("outside"), "{refused}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}

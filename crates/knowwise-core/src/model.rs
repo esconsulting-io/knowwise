@@ -17,9 +17,12 @@ pub const CAT_SCHEMA: &str = "knowwise.cat/v1";
 /// `knowwise.formats/v1`
 pub const FORMATS_SCHEMA: &str = "knowwise.formats/v1";
 
-pub const INDEX_FORMAT: u32 = 1;
+pub const INDEX_FORMAT: u32 = 2;
 pub const TOKENIZER_ID: &str = "en-v1";
+/// Kept in the config fingerprint for compatibility. Blocks are packed up to
+/// [`CHUNK_MAX_TOKENS`] within a container; there is no lower bound.
 pub const CHUNK_MIN_TOKENS: u32 = 32;
+/// Blocks in one container are packed into chunks of at most this many tokens.
 pub const CHUNK_MAX_TOKENS: u32 = 512;
 
 /// Kind of document KnowWise indexed or detected.

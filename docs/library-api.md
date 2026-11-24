@@ -11,12 +11,16 @@ let mut request = knowwise_core::SearchRequest::new("limitation of liability");
 let response = index.search(&request)?;
 let page = index.cat(&knowwise_core::CatRef::Path("notes.pdf".into()), 0)?;
 let document = knowwise_core::extract(path, &knowwise_core::ExtractOptions::default())?;
+let confined = index.extract_file("notes/agreement.pdf")?; // refuses paths outside the root
+let opts = index.saved_options(); // the options the index was last built with
 let markdown = knowwise_core::to_markdown(&document);
 let formats = knowwise_core::FormatRegistry::default();
 let _ = formats.formats();
 let _ = formats.default_ignores();
 let _ = formats.report();
 ```
+
+`Index::saved_options` returns `UpdateOptions` with the settings the last update used; pass it (with your own `rebuild`, threads, or deadline) to keep an index as `up` configured it. `Index::extract_file` is the confined form of `extract` for paths that come from an untrusted caller.
 
 `Index::open` takes an `IndexLocation` (a directory, or a start path to discover). `Index` is `Send + Sync`. Methods are synchronous. There is no tokio in this crate and no process-global rayon pool; extraction uses a pool built for that call.
 

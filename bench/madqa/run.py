@@ -1,115 +1,55 @@
 #!/usr/bin/env python3
-"""Index a corpus and run one MADQA variant.
-
-Dry-run uses fixtures/corpus and a fake model. It does not download MADQA and
-does not call an API.
-"""
-
+"""Run the agent over a MADQA split. Output is JSONL for the official evaluate.py."""
 from __future__ import annotations
 
 import argparse
 import json
-import shutil
-import subprocess
-import sys
-import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from agent import PAPER_K, SEARCH_ROUNDS, FakeModel, run_variant_a, run_variant_b, run_variant_c
-from knowwise_search import find_binary
-from manifest import write_manifest
-from score import load_jsonl, page_recall
+import pandas as pd
 
-PROMPT = (
-    "Answer from the retrieved pages. Cite a file and a page. "
-    "Search with keywords only: no boolean operators, quotes, or wildcards."
-)
+import agent
+import kw
 
-
-def index_corpus(binary: str, root: Path) -> None:
-    proc = subprocess.run(
-        [binary, "--format", "json", "up", str(root)],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        raise SystemExit(proc.stderr.strip() or proc.stdout.strip())
+HERE = Path(__file__).resolve().parent
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--variant", required=True, choices=["A", "B", "C"])
-    parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--split", default="dev")
-    parser.add_argument("--corpus", type=Path)
-    parser.add_argument("--questions", type=Path)
-    parser.add_argument("--out", type=Path)
-    parser.add_argument("--official-repo", type=Path)
-    parser.add_argument("--k", type=int, default=PAPER_K)
-    args = parser.parse_args()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--split", default="dev")
+    ap.add_argument("--corpus", type=Path, default=HERE / "data" / "pdfs")
+    ap.add_argument("--questions", type=Path)
+    ap.add_argument("--model", default="thinkingmachines/inkling-small")
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--limit", type=int)
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--T", type=int, default=10)
+    ap.add_argument("--k", type=int, default=5)
+    ap.add_argument("--no-index", action="store_true")
+    a = ap.parse_args()
 
-    here = Path(__file__).resolve().parent
-    if args.dry_run and args.variant == "C":
-        info = run_variant_c(args.official_repo)
-        print(info["message"])
-        return 0
-    if args.variant == "C":
-        info = run_variant_c(args.official_repo)
-        print(info["message"])
-        return 0 if info.get("skipped") is False else 2
+    qs = pd.read_parquet(a.questions or HERE / "data" / f"{a.split}.parquet").to_dict("records")[: a.limit]
+    if not a.no_index:
+        print("indexing", a.corpus, flush=True)
+        kw.index(a.corpus)
+    done = {}
+    if a.out.exists():
+        done = {json.loads(l)["id"]: l for l in a.out.read_text().splitlines() if l.strip()}
+    todo = [q for q in qs if q["id"] not in done]
+    a.out.parent.mkdir(parents=True, exist_ok=True)
 
-    binary = find_binary()
-    if args.dry_run:
-        questions = here / "fixtures" / "questions.jsonl"
-        source = here.parents[1] / "fixtures" / "corpus"
-        out = args.out or Path(tempfile.mkdtemp(prefix="knowwise-madqa-")) / "results.jsonl"
-    else:
-        if args.corpus is None or args.questions is None or args.out is None:
-            print("A real run needs --corpus, --questions, and --out.", file=sys.stderr)
-            return 2
-        questions = args.questions
-        source = args.corpus
-        out = args.out
+    def work(q):
+        try:
+            r = agent.run_question(a.corpus, q["question"], a.model, a.T, a.k)
+        except Exception as e:  # keep the run going; the row scores zero
+            r = {"answer": "", "citations": [], "search_history": [], "error": repr(e)}
+        return {"id": q["id"], "question": q["question"], **r}
 
-    work = Path(tempfile.mkdtemp(prefix="knowwise-madqa-corpus-"))
-    model = FakeModel()
-    rows = []
-    try:
-        shutil.copytree(source, work, dirs_exist_ok=True, symlinks=True)
-        index_corpus(binary, work)
-        for item in load_jsonl(questions):
-            if args.variant == "A":
-                produced = run_variant_a(work, item["question"], model, args.k)
-            else:
-                produced = run_variant_b(work, item["question"], model, args.k)
-            rows.append(
-                {
-                    "id": item["id"],
-                    "question": item["question"],
-                    "answer": produced["answer"],
-                    "citations": produced["citations"],
-                    "search_history": produced["search_history"],
-                }
-            )
-    finally:
-        # The working copy and its index are scratch; the results file is kept.
-        shutil.rmtree(work, ignore_errors=True)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    write_manifest(
-        out.with_suffix(".manifest.json"),
-        binary,
-        args.variant,
-        model.name,
-        PROMPT,
-        k=args.k,
-        rounds=SEARCH_ROUNDS,
-    )
-    recall = page_recall(rows, load_jsonl(questions))
-    print(json.dumps({"variant": args.variant, "page_recall": recall, "results": str(out)}))
-    if args.dry_run and recall < 1.0:
-        return 1
+    with open(a.out, "a") as f, ThreadPoolExecutor(a.workers) as ex:
+        for i, row in enumerate(ex.map(work, todo), 1):
+            f.write(json.dumps(row) + "\n"); f.flush()
+            print(f"{i}/{len(todo)} {row['id']} -> {row['answer'][:60]!r}", flush=True)
     return 0
 
 

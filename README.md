@@ -22,14 +22,11 @@ The library is `knowwise-core`. The CLI and the MCP server call that crate and n
 
 ```bash
 cargo test
-python3 bench/madqa/run.py --dry-run --variant A
 ```
-
-The benchmark harness does not download MADQA. The command that does, and the command that scores a real split, are in [bench/madqa/README.md](bench/madqa/README.md).
 
 ## MADQA
 
-[`bench-tools/madqa`](bench-tools/madqa/README.md) holds an agentic harness: `thinkingmachines/inkling-small` through OpenRouter, searching with `knowwise search` and reading with `knowwise cat` (`T = 10`, `k = 5`, text-only, no OCR or page images).
+[`bench/madqa`](bench/madqa/README.md) holds an agentic harness: `thinkingmachines/inkling-small` through OpenRouter, searching with `knowwise search` and reading with `knowwise cat` (`T = 10`, `k = 5`, text-only, no OCR or page images).
 
 **Status: ran `dev` (200 questions over 799 PDFs — 615 indexed / 20,539 chunks, 180 scanned/no-text-layer skipped, 4 corrupt, 0 run errors).**
 

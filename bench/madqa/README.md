@@ -1,40 +1,23 @@
-# MADQA harness
+# MADQA agentic harness
 
-This directory is the runner. It does not download the corpus and it does not call a model unless you ask it to.
+Runs [OxRML/MADQA](https://huggingface.co/datasets/OxRML/MADQA) with KnowWise as the retrieval layer and `thinkingmachines/inkling-small` (through OpenRouter) as the model.
 
-MADQA (OxRML/MADQA, paper defaults **T = 10**, **k = 5**) is a document-QA set: 2,250 questions over 800 DocumentCloud PDFs, splits train 1,550 / dev 200 / test 500 (hidden). The dataset is CC BY-NC 4.0. The PDFs stay under the DocumentCloud terms. The official evaluation code is Apache-2.0 at commit `978fa76`. The Hugging Face revision pinned here is `ac23a32`. The official agent CLI defaults are T = 5 and k = 3; this harness uses the paper values and writes them into the run manifest. Treat that difference as unresolved until a run is compared with the paper.
-
-## Dry run (no network, no API key)
-
-```bash
-python3 bench/madqa/run.py --dry-run --variant A
-```
-
-That copies `fixtures/corpus`, indexes it with the local `knowwise` binary, answers one canned question with a deterministic stand-in for the model, and scores page recall. Variants `B` and `C` have the same flag. `C` does not launch the official baseline in a dry run.
-
-## A real run, later
+| File | Job |
+| --- | --- |
+| `download.py` | Questions and document links from Hugging Face (`HUGGINGFACE_TOKEN`); `--pdfs` also fetches the PDFs, one at a time, resumable |
+| `kw.py` | `knowwise up`, `search`, `cat` |
+| `agent.py` | Tool-calling loop: `search`, `read_page`, `answer`. Text only. T = 10 rounds, k = 5 hits |
+| `run.py` | Indexes the corpus and runs a split to JSONL. Resumable |
+| `score.py` | ANLS\* accuracy, document and page F1 with the official `metrics.py` |
 
 ```bash
-python3 bench/madqa/download.py --split dev --i-understand-the-license
-python3 bench/madqa/run.py --variant A --split dev --corpus bench/madqa/data --out bench/madqa/runs/dev-a.jsonl
-python3 bench/madqa/run.py --variant B --split dev --corpus bench/madqa/data --out bench/madqa/runs/dev-b.jsonl
-python3 bench/madqa/run.py --variant C --split dev --official-repo /path/to/MADQA
+cargo build --release
+export OPENROUTER_API_TOKEN=... HUGGINGFACE_TOKEN=...
+python3 bench/madqa/download.py --split dev --pdfs
+python3 bench/madqa/run.py --split dev --out bench/madqa/runs/dev.jsonl
+python3 bench/madqa/score.py bench/madqa/runs/dev.jsonl
 ```
 
-`download.py` refuses to run without `--i-understand-the-license`. It loads `OxRML/MADQA` through Hugging Face `datasets` at revision `ac23a32` and does not vendor the PDFs.
+Only train and dev carry answers, so dev (200 questions) is the split to score. The corpus is the 800-PDF collection; the questions are asked against all of it.
 
-Variant A is a text agent. It may call `knowwise search` and `knowwise cat` (or the MCP tools). The tool description is keyword-only.
-
-Variant B is a drop-in `search(query, top_k)` that returns `{file, page_number, total_pages}` so it can sit where the official Whoosh engine sits. Page images still go out through the official agent code when you run that code yourself.
-
-Variant C invokes the official baseline when `--official-repo` points at a checkout and the keys that checkout expects are set. Otherwise it prints what is missing and exits 2. A dry run skips it.
-
-Official scoring, when you have the checkout and a network:
-
-```bash
-python eval/evaluate.py results.jsonl --split dev --by-category --by-domain --json
-```
-
-`--semantic` needs `GOOGLE_API_KEY`. The local scorer in this directory only computes page recall against a gold JSONL. Pass `--official` to `score.py` when you want the checkout's `eval/evaluate.py`.
-
-Each run writes a manifest next to the JSONL. It records the MADQA commit, the dataset revision, the KnowWise version, the model name, T, k, temperature, and the prompt text.
+`score.py` reports the non-semantic metrics. The official LLM-judge accuracy needs `GOOGLE_API_KEY` and is not computed here, so numbers are not directly comparable to the leaderboard's semantic accuracy.

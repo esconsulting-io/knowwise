@@ -1,6 +1,14 @@
-# knowwise-core 0.2
+# knowwise-core 0.3
 
-This is the public API. The CLI and the MCP server use these entry points and nothing else. The 0.2.0 signatures are the semver baseline; `main` did not have the crate yet, so cargo-semver-checks starts from this commit.
+This is the public API. The CLI and the MCP server use these entry points and nothing else. cargo-semver-checks compares it with `main`.
+
+0.3 is a breaking release for embedders:
+
+- Output types (`SearchResponse`, `Hit`, `UpdateReport`, `StatusReport`, `RefreshInfo`, `FreshnessReport`, `CatResult`, `FileOutcome`, `TypeCount`, `LineRange`, `FormatInfo`, `IgnoreLists`, `ProgressEvent`, `FormatsReport`, `FormatRow`, `IgnoreReport`) and the request enums (`IndexLocation`, `LockFailure`, `RefreshMode`, `SnippetMode`, `CatRef`, `LocatorSpec`) are `#[non_exhaustive]`, so fields and variants can be added in minor releases. Read their fields; do not build them with struct literals, and give `match` a wildcard arm.
+- Option structs (`UpdateOptions`, `SearchRequest`, `IndexOptions`, `RefreshOptions`, `ExtractOptions`) stay exhaustive so `..Default::default()` keeps working. A new field in one of them is a minor-version bump.
+- `LockFailure`, `FormatsReport`, `FormatRow`, `IgnoreReport` and every schema constant are re-exported.
+- `CatRef::parse` reads `h_<hex>:<n>`, `path`, and `path#page=N` the way the CLI does.
+- The index format is 3; older indexes are rebuilt by the next update.
 
 ```rust
 let index = knowwise_core::Index::create(root, knowwise_core::IndexOptions::default())?;
@@ -10,6 +18,7 @@ let refresh = index.refresh(&knowwise_core::RefreshOptions::default())?;
 let mut request = knowwise_core::SearchRequest::new("limitation of liability");
 let response = index.search(&request)?;
 let page = index.cat(&knowwise_core::CatRef::Path("notes.pdf".into()), 0)?;
+let same = index.cat(&knowwise_core::CatRef::parse("notes.pdf#page=2")?, 0)?;
 let document = knowwise_core::extract(path, &knowwise_core::ExtractOptions::default())?;
 let confined = index.extract_file("notes/agreement.pdf")?; // refuses paths outside the root
 let opts = index.saved_options(); // the options the index was last built with
@@ -30,7 +39,7 @@ let _ = formats.report();
 
 The JSON types (`SearchResponse`, `UpdateReport`, `StatusReport`, `CatResult`, `Document`, and the rest) are serde types and match the schemas in `schemas/`.
 
-Features, all on by default: `pdf`, `office`, `html`, `iwork`, `serde`. Turning `serde` off does not compile in 0.2. `unstable-extractors` declares an `Extractor` trait and is outside semver. `fuzzing` exposes `fuzz_input`.
+Features, all on by default: `pdf`, `office`, `html`, `iwork`, `serde`. Turning `serde` off does not compile. `unstable-extractors` declares an `Extractor` trait and is outside semver. `fuzzing` exposes `fuzz_input`.
 
 `examples/embed.rs` is the small embedding sample and is built in CI.
 

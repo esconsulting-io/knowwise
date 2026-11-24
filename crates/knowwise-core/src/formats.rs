@@ -254,6 +254,7 @@ impl FormatRegistry {
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
+#[non_exhaustive]
 pub struct FormatsReport {
     pub schema: String,
     pub formats: Vec<FormatRow>,
@@ -261,6 +262,7 @@ pub struct FormatsReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct FormatRow {
     pub id: &'static str,
     pub extensions: &'static [&'static str],
@@ -273,6 +275,7 @@ pub struct FormatRow {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct IgnoreReport {
     pub directories: &'static [&'static str],
     pub junk_files: &'static [&'static str],

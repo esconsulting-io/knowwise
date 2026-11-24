@@ -292,17 +292,14 @@ impl Index {
         let initial_build = manifest.docs.is_empty();
         let walked = discover::walk(&self.root, Some(&self.index_dir), &opts);
         let mut report = empty_report(&self.root, &self.index_dir, rebuilt, opts.dry_run);
-        for (path, msg) in &walked.errors {
-            let reason = if msg.contains("symlink_loop") {
-                ReasonCode::SymlinkLoop
-            } else if msg.contains("outside_root") {
-                ReasonCode::OutsideRoot
-            } else if msg.contains("Permission") {
-                ReasonCode::PermissionDenied
-            } else {
-                ReasonCode::IoError
-            };
-            push_outcome(&mut report, path, reason, Some(msg.clone()), None);
+        for err in &walked.errors {
+            push_outcome(
+                &mut report,
+                &err.path,
+                err.reason,
+                Some(err.detail.clone()),
+                None,
+            );
         }
         let mut live: HashMap<String, Candidate> = HashMap::new();
         for cand in walked.files {

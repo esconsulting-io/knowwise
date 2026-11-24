@@ -14,7 +14,7 @@
 
 #[cfg(not(feature = "serde"))]
 compile_error!(
-    "knowwise-core 0.2 requires the `serde` feature: the on-disk manifest and the public JSON types are the same structs"
+    "knowwise-core requires the `serde` feature: the on-disk manifest and the public JSON types are the same structs"
 );
 
 mod chunk;
@@ -32,19 +32,19 @@ mod store;
 mod tokenize;
 
 pub use error::{Error, Result};
-pub use formats::FormatRegistry;
+pub use formats::{FormatRegistry, FormatRow, FormatsReport, IgnoreReport};
 pub use index::{extract, Index};
 pub use model::{
     Block, BlockKind, CancellationToken, CatResult, DocType, Document, FileOutcome, FormatInfo,
     FreshnessReport, Hit, IgnoreLists, LineRange, Locator, PageHint, ProgressEvent, ProgressFn,
     ReasonCode, RefreshInfo, RefreshStatus, SearchResponse, StatusReport, TablePos, TypeCount,
-    UpdateReport, CHUNK_MAX_TOKENS, CHUNK_MIN_TOKENS, ERROR_SCHEMA, INDEX_FORMAT, SEARCH_SCHEMA,
-    STATUS_SCHEMA, TOKENIZER_ID,
+    UpdateReport, CAT_SCHEMA, CHUNK_MAX_TOKENS, CHUNK_MIN_TOKENS, DOCUMENT_SCHEMA, ERROR_SCHEMA,
+    FORMATS_SCHEMA, INDEX_FORMAT, SEARCH_SCHEMA, STATUS_SCHEMA, TOKENIZER_ID, UP_SCHEMA,
 };
 pub use options::{
     parse_duration, parse_include, parse_types, CatRef, ExtractOptions, IndexLocation,
-    IndexOptions, LocatorSpec, RefreshMode, RefreshOptions, SearchRequest, SnippetMode,
-    UpdateOptions,
+    IndexOptions, LocatorSpec, LockFailure, RefreshMode, RefreshOptions, SearchRequest,
+    SnippetMode, UpdateOptions,
 };
 
 /// Markdown rendering of an extracted document. Tables become GitHub-flavored rows.

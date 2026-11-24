@@ -6,8 +6,7 @@ use clap::{ArgAction, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use knowwise_core::{
     parse_duration, parse_include, parse_types, CatRef, ExtractOptions, FormatRegistry, Index,
-    IndexLocation, LocatorSpec, RefreshMode, SearchRequest, SnippetMode, UpdateOptions,
-    ERROR_SCHEMA,
+    IndexLocation, RefreshMode, SearchRequest, SnippetMode, UpdateOptions, ERROR_SCHEMA,
 };
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -26,17 +25,36 @@ struct Cli {
     verbose: u8,
     #[arg(short, long, global = true, action = ArgAction::SetTrue)]
     quiet: bool,
-    #[arg(long, global = true, env = "KNOWWISE_LOG", default_value = "text")]
-    log_format: String,
-    #[arg(long, global = true, default_value = "auto")]
-    color: String,
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        env = "KNOWWISE_LOG",
+        default_value = "text"
+    )]
+    log_format: LogFormat,
+    #[arg(long, global = true, value_enum, default_value = "auto")]
+    color: ColorChoice,
     #[arg(long, global = true, env = "KNOWWISE_THREADS")]
     threads: Option<usize>,
     #[command(subcommand)]
     command: Command,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum LogFormat {
+    Text,
+    Json,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ColorChoice {
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum OutFormat {
     Human,
     Json,
@@ -143,26 +161,79 @@ enum Command {
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(err) => {
-            let _ = err.print();
-            return ExitCode::from(2);
-        }
+        Err(err) => return ExitCode::from(clap_failure(&err)),
     };
     init_tracing(&cli);
-    let code = match run(cli) {
+    let format = desired_format(cli.format);
+    // The MCP server owns stdout for JSON-RPC, so its errors go to stderr.
+    let error_format = if matches!(cli.command, Command::Mcp) {
+        OutFormat::Human
+    } else {
+        format
+    };
+    let code = match run(cli, format) {
         Ok(code) => code,
         Err(err) => {
-            let format = desired_format(None);
-            emit_error(&err, format);
+            emit_error(&err, error_format);
             err.code()
         }
     };
     ExitCode::from(code.clamp(0, 255) as u8)
 }
 
+/// `--help` and `--version` are successes (exit 0). A usage error exits 2,
+/// and when the output is JSON it is also printed as `knowwise.error/v1`.
+fn clap_failure(err: &clap::Error) -> u8 {
+    if !err.use_stderr() {
+        let _ = err.print();
+        return 0;
+    }
+    let _ = err.print();
+    if matches!(format_from_args(), OutFormat::Json | OutFormat::Jsonl) {
+        let message = err.render().to_string();
+        let first = message
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim_start_matches("error: ");
+        let body = serde_json::json!({
+            "schema": ERROR_SCHEMA,
+            "error": "invalid_request",
+            "message": first,
+            "hint": "run `knowwise --help`",
+        });
+        println!("{body}");
+    }
+    2
+}
+
+/// The output format when argument parsing failed: `--format X` if it can
+/// still be read, then `KNOWWISE_FORMAT`, then the terminal check.
+fn format_from_args() -> OutFormat {
+    let args: Vec<String> = std::env::args().collect();
+    let mut flag = None;
+    for (i, arg) in args.iter().enumerate() {
+        let value = if let Some(v) = arg.strip_prefix("--format=") {
+            Some(v.to_string())
+        } else if arg == "--format" {
+            args.get(i + 1).cloned()
+        } else {
+            None
+        };
+        if let Some(v) = value {
+            flag = OutFormat::from_str(&v, true).ok();
+        }
+    }
+    if flag.is_none() {
+        flag = std::env::var("KNOWWISE_FORMAT")
+            .ok()
+            .and_then(|v| OutFormat::from_str(&v, true).ok());
+    }
+    desired_format(flag)
+}
+
 #[allow(clippy::field_reassign_with_default)]
-fn run(cli: Cli) -> knowwise_core::Result<i32> {
-    let format = desired_format(cli.format);
+fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
     match cli.command {
         Command::Up {
             path,
@@ -244,10 +315,14 @@ fn run(cli: Cli) -> knowwise_core::Result<i32> {
             refresh_timeout,
             explain,
         } => {
-            let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
-            if limit > 1000 {
-                return Err(knowwise_core::Error::invalid("--limit cannot exceed 1000"));
+            // Bad arguments are reported before the index is opened, so they
+            // exit 2 even where there is no index.
+            if limit == 0 || limit > 1000 {
+                return Err(knowwise_core::Error::invalid(
+                    "--limit must be between 1 and 1000",
+                ));
             }
+            let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
             let mut request = SearchRequest::new(query.join(" "));
             request.limit = limit;
             request.offset = offset;
@@ -284,8 +359,19 @@ fn run(cli: Cli) -> knowwise_core::Result<i32> {
                     timeout: parse_duration(&spec)?,
                 };
             }
+            request.cancel = install_cancel();
             let response = index.search(&request)?;
-            emit(&response, format);
+            if format == OutFormat::Jsonl {
+                // One hit per line, for streaming consumers.
+                for hit in &response.hits {
+                    println!(
+                        "{}",
+                        serde_json::to_string(hit).unwrap_or_else(|_| "{}".into())
+                    );
+                }
+            } else {
+                emit(&response, format);
+            }
             if response.hits.is_empty() {
                 Ok(1)
             } else {
@@ -294,7 +380,7 @@ fn run(cli: Cli) -> knowwise_core::Result<i32> {
         }
         Command::Cat { reference, context } => {
             let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
-            let cat_ref = parse_reference(&reference)?;
+            let cat_ref = CatRef::parse(&reference)?;
             let result = index.cat(&cat_ref, context)?;
             match format {
                 OutFormat::Json | OutFormat::Jsonl => emit(&result, format),
@@ -415,13 +501,7 @@ fn desired_format(flag: Option<OutFormat>) -> OutFormat {
 
 fn emit<T: serde::Serialize>(value: &T, format: OutFormat) {
     match format {
-        OutFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string(value).unwrap_or_else(|_| "{}".into())
-            );
-        }
-        OutFormat::Jsonl => {
+        OutFormat::Json | OutFormat::Jsonl => {
             println!(
                 "{}",
                 serde_json::to_string(value).unwrap_or_else(|_| "{}".into())
@@ -473,40 +553,18 @@ fn emit_error(err: &knowwise_core::Error, format: OutFormat) {
     }
 }
 
-fn parse_reference(reference: &str) -> knowwise_core::Result<CatRef> {
-    if reference.starts_with("h_") && reference.contains(':') {
-        return Ok(CatRef::HitId(reference.to_string()));
-    }
-    if let Some((path, spec)) = reference.split_once('#') {
-        let (kind, value) = spec.split_once('=').ok_or_else(|| {
-            knowwise_core::Error::invalid(format!("locator must look like page=1, got {spec}"))
-        })?;
-        let n: u32 = value.parse().map_err(|_| {
-            knowwise_core::Error::invalid(format!("locator value is not a number: {spec}"))
-        })?;
-        let spec = match kind {
-            "page" => LocatorSpec::Page(n),
-            "paragraph" => LocatorSpec::Paragraph(n),
-            "line" => LocatorSpec::Line(n),
-            "slide" => LocatorSpec::Slide(n),
-            other => {
-                return Err(knowwise_core::Error::invalid(format!(
-                    "unknown locator `{other}`"
-                )))
-            }
-        };
-        return Ok(CatRef::Located {
-            path: path.to_string(),
-            spec,
-        });
-    }
-    Ok(CatRef::Path(reference.to_string()))
-}
-
+/// Ctrl-C or SIGTERM cancels the running operation, which stops at the next
+/// file or batch and exits 130. A second signal exits 130 at once, without
+/// waiting for a file that is still being extracted.
 fn install_cancel() -> knowwise_core::CancellationToken {
     let token = knowwise_core::CancellationToken::new();
     let cloned = token.clone();
-    let _ = ctrlc::set_handler(move || cloned.cancel());
+    let _ = ctrlc::set_handler(move || {
+        if cloned.is_cancelled() {
+            std::process::exit(130);
+        }
+        cloned.cancel();
+    });
     token
 }
 
@@ -521,13 +579,19 @@ fn init_tracing(cli: &Cli) {
     } else {
         "warn"
     };
-    let no_color = cli.color == "never" || std::env::var_os("NO_COLOR").is_some();
+    let ansi = match cli.color {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => {
+            std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal()
+        }
+    };
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
         .with_writer(std::io::stderr)
-        .with_ansi(!no_color && std::io::stderr().is_terminal());
-    if cli.log_format == "json" {
+        .with_ansi(ansi);
+    if cli.log_format == LogFormat::Json {
         let _ = builder.json().try_init();
     } else {
         let _ = builder.try_init();

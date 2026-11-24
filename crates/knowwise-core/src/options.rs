@@ -8,6 +8,7 @@ use crate::DocType;
 
 /// Where an index lives.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum IndexLocation {
     /// Walk parents of `start` looking for `.knowwise/`, the way git finds `.git`.
     Discover { start: PathBuf },
@@ -45,6 +46,7 @@ impl IndexOptions {
 
 /// What to do when the writer lock cannot be acquired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LockFailure {
     /// `up`: return [`crate::Error::Locked`].
     Error,
@@ -184,6 +186,7 @@ impl SavedOptions {
 
 /// How `search` treats a stale index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RefreshMode {
     /// Check, and if stale run one incremental update capped by `timeout`.
     /// `timeout == 0` checks and does not update.
@@ -214,6 +217,7 @@ impl Default for RefreshOptions {
 
 /// Snippet bounding. The character and line modes are mutually exclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SnippetMode {
     Chars(usize),
     Lines(usize),
@@ -261,14 +265,51 @@ impl SearchRequest {
 
 /// Reference accepted by [`crate::Index::cat`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CatRef {
     HitId(String),
     Path(String),
     Located { path: String, spec: LocatorSpec },
 }
 
+impl CatRef {
+    /// Parse what a person or an agent typed: a hit id (`h_<hex>:<n>`), a
+    /// path, or a path with a locator (`notes.pdf#page=2`, `#paragraph=`,
+    /// `#line=`, `#slide=`). The CLI and the MCP server share this parser.
+    pub fn parse(reference: &str) -> crate::Result<Self> {
+        if reference.starts_with("h_") && reference.contains(':') {
+            return Ok(CatRef::HitId(reference.to_string()));
+        }
+        let Some((path, spec)) = reference.split_once('#') else {
+            return Ok(CatRef::Path(reference.to_string()));
+        };
+        let (kind, value) = spec.split_once('=').ok_or_else(|| {
+            crate::Error::invalid(format!("locator must look like page=1, got {spec}"))
+        })?;
+        let n: u32 = value
+            .parse()
+            .map_err(|_| crate::Error::invalid(format!("locator value is not a number: {spec}")))?;
+        let spec = match kind {
+            "page" => LocatorSpec::Page(n),
+            "paragraph" => LocatorSpec::Paragraph(n),
+            "line" => LocatorSpec::Line(n),
+            "slide" => LocatorSpec::Slide(n),
+            other => {
+                return Err(crate::Error::invalid(format!(
+                    "unknown locator `{other}` (expected page, paragraph, line, slide)"
+                )))
+            }
+        };
+        Ok(CatRef::Located {
+            path: path.to_string(),
+            spec,
+        })
+    }
+}
+
 /// A coarse locator typed by a person or an agent (`file.pdf#page=2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LocatorSpec {
     Line(u32),
     Page(u32),

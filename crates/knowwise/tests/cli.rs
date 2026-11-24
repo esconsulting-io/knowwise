@@ -364,3 +364,148 @@ fn mcp_extract_refuses_paths_outside_the_root() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&outside);
 }
+
+#[test]
+fn help_and_version_exit_0_and_usage_errors_exit_2() {
+    assert_eq!(run(&["--version"]).status.code(), Some(0));
+    assert_eq!(run(&["--help"]).status.code(), Some(0));
+    assert_eq!(run(&["search", "--help"]).status.code(), Some(0));
+
+    let bad = run(&["--format", "json", "search", "--no-such-flag"]);
+    assert_eq!(bad.status.code(), Some(2));
+    let body: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(body["error"], "invalid_request");
+    assert_schema("error.v1.json", &body);
+
+    let bad_color = run(&["--color", "sometimes", "status"]);
+    assert_eq!(bad_color.status.code(), Some(2));
+}
+
+#[test]
+fn argument_errors_win_over_a_missing_index_and_follow_format() {
+    let dir = std::env::temp_dir().join(format!("knowwise-noindex-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let limit = run(&["--root", root, "search", "x", "--limit", "1001"]);
+    assert_eq!(limit.status.code(), Some(2));
+
+    // --format human on a pipe: the error is text on stderr, stdout is empty.
+    let human = run(&["--root", root, "--format", "human", "status"]);
+    assert_eq!(human.status.code(), Some(3));
+    assert!(
+        human.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&human.stdout)
+    );
+    assert!(!human.stderr.is_empty());
+
+    // The MCP server keeps stdout for JSON-RPC, even when it cannot start.
+    let mcp = Command::new(bin())
+        .args(["--root", root, "mcp"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(mcp.status.code(), Some(3));
+    assert!(
+        mcp.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&mcp.stdout)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jsonl_prints_one_hit_per_line() {
+    let dir = small_root("jsonl");
+    std::fs::write(dir.join("more.txt"), "another liability note\n").unwrap();
+    assert!(run(&["up", dir.to_str().unwrap()]).status.success());
+    let out = run(&[
+        "--root",
+        dir.to_str().unwrap(),
+        "--format",
+        "jsonl",
+        "search",
+        "liability",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    for line in lines {
+        let hit: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(hit["hit_id"].as_str().unwrap().starts_with("h_"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_tool_failures_are_is_error_results() {
+    let dir = small_root("mcp-errors");
+    assert!(run(&["up", dir.to_str().unwrap()]).status.success());
+    let mut child = Command::new(bin())
+        .args(["--root", dir.to_str().unwrap(), "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let response = |id: u64| -> serde_json::Value {
+        loop {
+            let line = rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("mcp server did not answer in 30s");
+            let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if value["id"] == id {
+                return value;
+            }
+        }
+    };
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-11-25","capabilities":{{}},"clientInfo":{{"name":"knowwise-test","version":"0"}}}}}}"#
+    )
+    .unwrap();
+    let init = response(1);
+    assert_eq!(
+        init["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION"),
+        "{init}"
+    );
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": { "name": "cat", "arguments": { "reference": "notes.txt#chapter=2" } }
+    });
+    writeln!(stdin, "{call}").unwrap();
+    let failed = response(2);
+    assert!(failed.get("error").is_none(), "{failed}");
+    assert_eq!(failed["result"]["isError"], true, "{failed}");
+    assert_eq!(
+        failed["result"]["structuredContent"]["error"], "invalid_request",
+        "{failed}"
+    );
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": { "name": "search", "arguments": { "query": "liability", "limit": 5000 } }
+    });
+    writeln!(stdin, "{call}").unwrap();
+    assert_eq!(response(3)["result"]["isError"], true);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}

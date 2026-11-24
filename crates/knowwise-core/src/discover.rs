@@ -1,6 +1,5 @@
 //! Tree walk: gitignore semantics, default ignores, secret files, package directories.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -23,7 +22,49 @@ pub struct Candidate {
 
 pub struct WalkOutput {
     pub files: Vec<Candidate>,
-    pub errors: Vec<(String, String)>,
+    pub errors: Vec<WalkError>,
+}
+
+/// A path the walk could not visit, with a typed reason.
+#[derive(Debug, Clone)]
+pub struct WalkError {
+    pub path: String,
+    pub reason: crate::ReasonCode,
+    pub detail: String,
+}
+
+impl WalkError {
+    fn new(path: String, reason: crate::ReasonCode, detail: impl Into<String>) -> Self {
+        Self {
+            path,
+            reason,
+            detail: detail.into(),
+        }
+    }
+
+    fn from_io(path: String, err: &std::io::Error) -> Self {
+        let reason = if err.kind() == std::io::ErrorKind::PermissionDenied {
+            crate::ReasonCode::PermissionDenied
+        } else {
+            crate::ReasonCode::IoError
+        };
+        Self::new(path, reason, err.to_string())
+    }
+}
+
+/// Classify an error from the `ignore` walker by its variant, not its text.
+fn classify(err: &ignore::Error) -> (crate::ReasonCode, Option<&Path>) {
+    match err {
+        ignore::Error::Loop { child, .. } => (crate::ReasonCode::SymlinkLoop, Some(child)),
+        ignore::Error::WithPath { path, err } => (classify(err).0, Some(path)),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+            classify(err)
+        }
+        ignore::Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => {
+            (crate::ReasonCode::PermissionDenied, None)
+        }
+        _ => (crate::ReasonCode::IoError, None),
+    }
 }
 
 pub fn walk(root: &Path, index_dir: Option<&Path>, opts: &UpdateOptions) -> WalkOutput {
@@ -66,7 +107,7 @@ pub fn walk(root: &Path, index_dir: Option<&Path>, opts: &UpdateOptions) -> Walk
     let index_hint = index_dir.map(|p| p.to_path_buf());
     let whitelist_for_filter = knowwise_ignore.clone();
     let prune_outside = opts.follow_symlinks && !opts.allow_outside_root;
-    let pruned: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> = Default::default();
+    let pruned: std::sync::Arc<std::sync::Mutex<Vec<WalkError>>> = Default::default();
     let pruned_for_filter = std::sync::Arc::clone(&pruned);
     builder.filter_entry(move |entry| {
         let path = entry.path();
@@ -95,7 +136,11 @@ pub fn walk(root: &Path, index_dir: Option<&Path>, opts: &UpdateOptions) -> Walk
             if let Ok(canon) = std::fs::canonicalize(path) {
                 if !canon.starts_with(&root_canon_for_filter) {
                     if let Ok(mut list) = pruned_for_filter.lock() {
-                        list.push((rel_of(&root_for_filter, path), "outside_root".into()));
+                        list.push(WalkError::new(
+                            rel_of(&root_for_filter, path),
+                            crate::ReasonCode::OutsideRoot,
+                            format!("links to {}", canon.display()),
+                        ));
                     }
                     return false;
                 }
@@ -106,18 +151,16 @@ pub fn walk(root: &Path, index_dir: Option<&Path>, opts: &UpdateOptions) -> Walk
 
     let mut files = Vec::new();
     let mut errors = Vec::new();
-    let mut seen_dirs = HashSet::<(u64, u64)>::new();
 
     for result in builder.build() {
         let entry = match result {
             Ok(entry) => entry,
             Err(err) => {
-                let path = match &err {
-                    ignore::Error::WithPath { path, .. } => rel_of(&root, path),
-                    ignore::Error::Loop { child, .. } => rel_of(&root, child),
-                    _ => root.display().to_string(),
-                };
-                errors.push((path, err.to_string()));
+                let (reason, at) = classify(&err);
+                let path = at
+                    .map(|p| rel_of(&root, p))
+                    .unwrap_or_else(|| root.display().to_string());
+                errors.push(WalkError::new(path, reason, err.to_string()));
                 continue;
             }
         };
@@ -126,10 +169,10 @@ pub fn walk(root: &Path, index_dir: Option<&Path>, opts: &UpdateOptions) -> Walk
             continue;
         }
         let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+        // Directory cycles under --follow-symlinks are reported by the walker
+        // itself as `ignore::Error::Loop`. A directory reached twice through
+        // two links that do not form a cycle is not a loop.
         if is_dir && !is_package_dir(path) {
-            if opts.follow_symlinks && !remember_dir(path, &mut seen_dirs) {
-                errors.push((rel_of(&root, path), "symlink_loop".into()));
-            }
             continue;
         }
         if entry.file_type().is_some_and(|t| t.is_symlink()) && !opts.follow_symlinks {
@@ -138,7 +181,11 @@ pub fn walk(root: &Path, index_dir: Option<&Path>, opts: &UpdateOptions) -> Walk
         if opts.follow_symlinks && !opts.allow_outside_root {
             if let Ok(canon) = std::fs::canonicalize(path) {
                 if !canon.starts_with(&root_canon) {
-                    errors.push((rel_of(&root, path), "outside_root".into()));
+                    errors.push(WalkError::new(
+                        rel_of(&root, path),
+                        crate::ReasonCode::OutsideRoot,
+                        format!("links to {}", canon.display()),
+                    ));
                     continue;
                 }
             }
@@ -153,7 +200,7 @@ pub fn walk(root: &Path, index_dir: Option<&Path>, opts: &UpdateOptions) -> Walk
         let meta = match std::fs::metadata(path) {
             Ok(m) => m,
             Err(err) => {
-                errors.push((rel, err.to_string()));
+                errors.push(WalkError::from_io(rel, &err));
                 continue;
             }
         };
@@ -280,19 +327,6 @@ fn inside_index(
         }
     }
     false
-}
-
-fn remember_dir(path: &Path, seen: &mut HashSet<(u64, u64)>) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(meta) = std::fs::metadata(path) {
-            let key = (meta.dev(), meta.ino());
-            return seen.insert(key);
-        }
-    }
-    let _ = (path, seen);
-    true
 }
 
 fn dir_size(path: &Path) -> u64 {

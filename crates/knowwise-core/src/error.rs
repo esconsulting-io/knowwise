@@ -59,6 +59,8 @@ impl Error {
         }
     }
 
+    /// A sentence telling a person what to do next, when there is one. The
+    /// CLI prints it under the error and puts it in `knowwise.error/v1`.
     pub fn hint(&self) -> Option<&str> {
         match self {
             Error::NoIndex { hint, .. } => Some(hint.as_str()),

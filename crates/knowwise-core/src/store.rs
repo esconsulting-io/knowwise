@@ -96,7 +96,7 @@ pub fn write_options(dir: &Path, opts: &UpdateOptions) -> crate::Result<()> {
     atomic_write(&dir.join(OPTIONS_NAME), &body)
 }
 
-/// The saved build options, or `None` for an index written before 0.2.1.
+/// The saved build options, or `None` for an index written before 0.3.
 pub fn read_options(dir: &Path) -> Option<SavedOptions> {
     let bytes = std::fs::read(dir.join(OPTIONS_NAME)).ok()?;
     serde_json::from_slice(&bytes).ok()

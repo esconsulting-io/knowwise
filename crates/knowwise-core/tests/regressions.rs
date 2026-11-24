@@ -1,4 +1,4 @@
-//! Regression tests for the review fixes: stored text round trips, refresh
+//! Regression tests: stored text round trips, refresh
 //! keeps `up` options, partial updates stay consistent, older formats rebuild,
 //! and untrusted paths stay inside the root.
 

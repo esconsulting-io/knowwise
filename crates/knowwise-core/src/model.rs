@@ -231,7 +231,8 @@ pub enum Locator {
         paragraph_end: u32,
         notes: bool,
     },
-    /// Best-effort Pages locator. Reserved for M3; not produced in 0.2.
+    /// Best-effort Pages locator. Reserved for a future Pages extractor; no
+    /// extractor produces it yet.
     Pages {
         #[serde(skip_serializing_if = "Option::is_none")]
         paragraph_start: Option<u32>,
@@ -240,7 +241,8 @@ pub enum Locator {
         #[serde(skip_serializing_if = "Option::is_none")]
         storage: Option<String>,
     },
-    /// Best-effort Keynote locator. Reserved for M3; not produced in 0.2.
+    /// Best-effort Keynote locator. Reserved for a future Keynote extractor; no
+    /// extractor produces it yet.
     Key {
         #[serde(skip_serializing_if = "Option::is_none")]
         slide: Option<u32>,

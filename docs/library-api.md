@@ -1,14 +1,8 @@
-# knowwise-core 0.3
+# knowwise-core library API
 
 This is the public API. The CLI and the MCP server use these entry points and nothing else. cargo-semver-checks compares it with `main`.
 
-0.3 is a breaking release for embedders:
-
-- Output types (`SearchResponse`, `Hit`, `UpdateReport`, `StatusReport`, `RefreshInfo`, `FreshnessReport`, `CatResult`, `FileOutcome`, `TypeCount`, `LineRange`, `FormatInfo`, `IgnoreLists`, `ProgressEvent`, `FormatsReport`, `FormatRow`, `IgnoreReport`) and the request enums (`IndexLocation`, `LockFailure`, `RefreshMode`, `SnippetMode`, `CatRef`, `LocatorSpec`) are `#[non_exhaustive]`, so fields and variants can be added in minor releases. Read their fields; do not build them with struct literals, and give `match` a wildcard arm.
-- Option structs (`UpdateOptions`, `SearchRequest`, `IndexOptions`, `RefreshOptions`, `ExtractOptions`) stay exhaustive so `..Default::default()` keeps working. A new field in one of them is a minor-version bump.
-- `LockFailure`, `FormatsReport`, `FormatRow`, `IgnoreReport` and every schema constant are re-exported.
-- `CatRef::parse` reads `h_<hex>:<n>`, `path`, and `path#page=N` the way the CLI does.
-- The index format is 3; older indexes are rebuilt by the next update.
+Output types and request enums are `#[non_exhaustive]`, so fields and variants can be added in minor releases. Read their fields; do not build them with struct literals, and give `match` a wildcard arm. Option structs (`UpdateOptions`, `SearchRequest`, `IndexOptions`, `RefreshOptions`, `ExtractOptions`) stay exhaustive so `..Default::default()` keeps working; a new field in one of them is a minor-version bump. See [CHANGELOG.md](../CHANGELOG.md) for what changed between releases.
 
 ```rust
 let index = knowwise_core::Index::create(root, knowwise_core::IndexOptions::default())?;

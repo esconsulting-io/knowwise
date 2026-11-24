@@ -13,6 +13,8 @@ license = "Apache-2.0"
 rust-version = "1.89"
 version = "0.3.0"
 authors = ["KnowWise contributors"]
+repository = "https://github.com/esconsulting-io/knowwise"
+homepage = "https://github.com/esconsulting-io/knowwise"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

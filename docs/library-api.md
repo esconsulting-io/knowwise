@@ -37,7 +37,7 @@ let _ = formats.report();
 
 `CancellationToken` is an `Arc<AtomicBool>`. The progress callback is `Arc<dyn Fn(ProgressEvent) + Send + Sync>`.
 
-The JSON types (`SearchResponse`, `UpdateReport`, `StatusReport`, `CatResult`, `Document`, and the rest) are serde types and match the schemas in `schemas/`.
+The JSON types are serde types. `SearchResponse`, `UpdateReport`, `StatusReport`, `CatResult`, `Document` and the error body have schemas in `schemas/` (`search`, `up`, `status`, `cat`, `document`, `error`), and the CLI tests validate every command's output, and the MCP results, against them. `formats --json` has no schema yet.
 
 Features, all on by default: `pdf`, `office`, `html`, `iwork`, `serde`. Turning `serde` off does not compile. `unstable-extractors` declares an `Extractor` trait and is outside semver. `fuzzing` exposes `fuzz_input`.
 

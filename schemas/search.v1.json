@@ -2,52 +2,459 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://knowwise.dev/schemas/search.v1.json",
   "type": "object",
-  "required": ["schema", "query", "query_terms", "index_root", "index_dir", "stale", "refresh", "took_ms", "total_hits", "hits"],
+  "required": [
+    "schema",
+    "query",
+    "query_terms",
+    "index_root",
+    "index_dir",
+    "stale",
+    "refresh",
+    "took_ms",
+    "total_hits",
+    "hits"
+  ],
   "properties": {
-    "schema": { "const": "knowwise.search/v1" },
-    "query": { "type": "string" },
-    "query_terms": { "type": "array", "items": { "type": "string" } },
-    "index_root": { "type": "string" },
-    "index_dir": { "type": "string" },
-    "stale": { "type": ["boolean", "null"] },
-    "refresh": { "$ref": "#/$defs/refresh" },
-    "took_ms": { "type": "number" },
-    "total_hits": { "type": "integer", "minimum": 0 },
-    "hits": { "type": "array", "items": { "$ref": "#/$defs/hit" } }
+    "schema": {
+      "const": "knowwise.search/v1"
+    },
+    "query": {
+      "type": "string"
+    },
+    "query_terms": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "index_root": {
+      "type": "string"
+    },
+    "index_dir": {
+      "type": "string"
+    },
+    "stale": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "refresh": {
+      "$ref": "#/$defs/refresh"
+    },
+    "took_ms": {
+      "type": "number"
+    },
+    "total_hits": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "hits": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/hit"
+      }
+    }
   },
   "$defs": {
     "refresh": {
       "type": "object",
-      "required": ["status", "files_added", "files_changed", "files_deleted", "files_failed", "check_ms", "took_ms"],
+      "required": [
+        "status",
+        "files_added",
+        "files_changed",
+        "files_deleted",
+        "files_failed",
+        "check_ms",
+        "took_ms"
+      ],
       "properties": {
-        "status": { "enum": ["not_needed", "refreshed", "partial", "skipped_locked", "skipped_readonly", "disabled", "failed"] },
-        "files_added": { "type": "integer" },
-        "files_changed": { "type": "integer" },
-        "files_deleted": { "type": "integer" },
-        "files_failed": { "type": "integer" },
-        "check_ms": { "type": "number" },
-        "took_ms": { "type": "number" },
-        "message": { "type": "string" }
+        "status": {
+          "enum": [
+            "not_needed",
+            "refreshed",
+            "partial",
+            "skipped_locked",
+            "skipped_readonly",
+            "disabled",
+            "failed"
+          ]
+        },
+        "files_added": {
+          "type": "integer"
+        },
+        "files_changed": {
+          "type": "integer"
+        },
+        "files_deleted": {
+          "type": "integer"
+        },
+        "files_failed": {
+          "type": "integer"
+        },
+        "check_ms": {
+          "type": "number"
+        },
+        "took_ms": {
+          "type": "number"
+        },
+        "message": {
+          "type": "string"
+        }
       }
     },
     "hit": {
       "type": "object",
-      "required": ["rank", "hit_id", "score", "path", "doc_type", "best_effort", "title", "locator", "text_lines", "snippet", "highlights", "more_hits_in_doc"],
+      "required": [
+        "rank",
+        "hit_id",
+        "score",
+        "path",
+        "doc_type",
+        "best_effort",
+        "title",
+        "locator",
+        "text_lines",
+        "snippet",
+        "highlights",
+        "more_hits_in_doc"
+      ],
       "properties": {
-        "rank": { "type": "integer" },
-        "hit_id": { "type": "string" },
-        "score": { "type": "number" },
-        "path": { "type": "string" },
-        "doc_type": { "type": "string" },
-        "best_effort": { "type": "boolean" },
-        "title": { "type": "string" },
-        "locator": { "type": "object" },
-        "text_lines": { "type": "object" },
-        "snippet": { "type": "string" },
-        "highlights": { "type": "array", "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "integer" } } },
-        "more_hits_in_doc": { "type": "integer" },
-        "explain": { "type": "string" }
+        "rank": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "hit_id": {
+          "type": "string",
+          "pattern": "^h_[0-9a-f]{8,}:[0-9]+$"
+        },
+        "score": {
+          "type": "number"
+        },
+        "path": {
+          "type": "string"
+        },
+        "doc_type": {
+          "enum": [
+            "text",
+            "markdown",
+            "csv",
+            "tsv",
+            "html",
+            "pdf",
+            "docx",
+            "pptx",
+            "pages",
+            "key"
+          ]
+        },
+        "best_effort": {
+          "type": "boolean"
+        },
+        "title": {
+          "type": "string"
+        },
+        "locator": {
+          "$ref": "#/$defs/locator"
+        },
+        "text_lines": {
+          "type": "object",
+          "required": [
+            "start",
+            "end"
+          ],
+          "properties": {
+            "start": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "end": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "snippet": {
+          "type": "string"
+        },
+        "highlights": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "integer"
+            }
+          }
+        },
+        "more_hits_in_doc": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "explain": {
+          "type": "string"
+        }
       }
+    },
+    "locator": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "text",
+            "markdown",
+            "html",
+            "pdf",
+            "docx",
+            "pptx",
+            "pages",
+            "key"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "text"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "line_start",
+              "line_end"
+            ],
+            "properties": {
+              "line_start": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "line_end": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "markdown"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "line_start",
+              "line_end",
+              "heading_path"
+            ],
+            "properties": {
+              "line_start": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "line_end": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "heading_path": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "html"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "line_start",
+              "line_end",
+              "heading_path"
+            ],
+            "properties": {
+              "line_start": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "line_end": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "byte_start": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "byte_end": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "heading_path": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "title": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "pdf"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "page",
+              "line_start",
+              "line_end"
+            ],
+            "properties": {
+              "page": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "page_label": {
+                "type": "string"
+              },
+              "line_start": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "line_end": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "docx"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "paragraph_start",
+              "paragraph_end"
+            ],
+            "properties": {
+              "paragraph_start": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "paragraph_end": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "part": {
+                "type": "string"
+              },
+              "table": {
+                "type": "object",
+                "required": [
+                  "index",
+                  "row",
+                  "col"
+                ],
+                "properties": {
+                  "index": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "row": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "col": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              },
+              "page_hint": {
+                "type": "object",
+                "required": [
+                  "page",
+                  "approximate"
+                ],
+                "properties": {
+                  "page": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "approximate": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "pptx"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "slide",
+              "paragraph_start",
+              "paragraph_end",
+              "notes"
+            ],
+            "properties": {
+              "slide": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "shape": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "paragraph_start": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "paragraph_end": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "notes": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }

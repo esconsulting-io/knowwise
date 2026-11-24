@@ -29,5 +29,7 @@ bench/madqa/data/
 bench/madqa/runs/
 fuzz/target/
 fuzz/corpus/
+fuzz/artifacts/
+fuzz/Cargo.lock
 __pycache__/
 *.pyc

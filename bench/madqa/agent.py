@@ -9,6 +9,8 @@ from knowwise_search import as_whoosh, search
 
 PAPER_T = 10
 PAPER_K = 5
+# Each variant below makes one keyword search per question.
+SEARCH_ROUNDS = 1
 
 # The official repository's sample agent uses T=5 and k=3. This harness follows
 # the paper (T=10, k=5) and records both numbers in the manifest.

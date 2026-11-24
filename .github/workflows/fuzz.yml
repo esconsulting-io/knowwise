@@ -2,21 +2,56 @@ name: fuzz
 
 on:
   schedule:
-    - cron: "0 6 * * 1"
+    - cron: "17 6 * * 1"
   workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target
+        default: "600"
+
+permissions:
+  contents: read
 
 jobs:
   fuzz:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { name: html, seeds: "*.html report.doc" }
+          - { name: zip, seeds: "*.docx *.pptx *.xlsx *.zip Deck.key" }
+          - { name: pdf, seeds: "*.pdf mislabeled.txt" }
+          - { name: cfb, seeds: "legacy.* encrypted.docx" }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
       - run: cargo install cargo-fuzz --locked
-      - run: cargo +nightly fuzz run html -- -max_total_time=20
+      # The corpus grows across runs; the committed fixtures seed it.
+      - uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target.name }}
+          key: fuzz-corpus-${{ matrix.target.name }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target.name }}-
+      - name: seed from fixtures
+        run: |
+          mkdir -p fuzz/corpus/${{ matrix.target.name }}
+          cd fixtures/corpus
+          for f in ${{ matrix.target.seeds }}; do
+            [ -f "$f" ] && cp "$f" "../../fuzz/corpus/${{ matrix.target.name }}/seed-$f"
+          done
+          ls ../../fuzz/corpus/${{ matrix.target.name }} | head
+      - name: fuzz
         working-directory: fuzz
-      - run: cargo +nightly fuzz run zip -- -max_total_time=20
-        working-directory: fuzz
-      - run: cargo +nightly fuzz run pdf -- -max_total_time=20
-        working-directory: fuzz
-      - run: cargo +nightly fuzz run cfb -- -max_total_time=20
-        working-directory: fuzz
+        run: >
+          cargo +nightly fuzz run ${{ matrix.target.name }}
+          corpus/${{ matrix.target.name }}
+          -- -max_total_time=${{ github.event.inputs.seconds || '600' }} -rss_limit_mb=2048
+      - name: upload crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target.name }}
+          path: fuzz/artifacts/${{ matrix.target.name }}
+          if-no-files-found: ignore

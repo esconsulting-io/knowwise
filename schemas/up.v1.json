@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://knowwise.dev/schemas/up.v1.json",
+  "type": "object",
+  "required": [
+    "schema",
+    "index_root",
+    "index_dir",
+    "files_seen",
+    "files_indexed",
+    "files_unchanged",
+    "files_skipped",
+    "files_failed",
+    "chunks",
+    "by_type",
+    "outcomes",
+    "took_ms",
+    "rebuilt",
+    "dry_run"
+  ],
+  "properties": {
+    "schema": {
+      "const": "knowwise.up/v1"
+    },
+    "index_root": {
+      "type": "string"
+    },
+    "index_dir": {
+      "type": "string"
+    },
+    "files_seen": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "files_indexed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "files_unchanged": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "files_skipped": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "files_failed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "chunks": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "by_type": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "indexed",
+          "skipped",
+          "failed"
+        ],
+        "properties": {
+          "indexed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "skipped": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "outcomes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "path",
+          "reason"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "reason": {
+            "enum": [
+              "ok",
+              "ok_best_effort",
+              "unchanged",
+              "legacy_unsupported",
+              "unsupported",
+              "too_large",
+              "encrypted",
+              "no_text_layer",
+              "partial",
+              "corrupt",
+              "timeout",
+              "resource_limit",
+              "extractor_panic",
+              "permission_denied",
+              "io_error",
+              "symlink_loop",
+              "outside_root",
+              "ignored_secret"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "doc_type": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "took_ms": {
+      "type": "number",
+      "minimum": 0
+    },
+    "rebuilt": {
+      "type": "boolean"
+    },
+    "dry_run": {
+      "type": "boolean"
+    }
+  }
+}

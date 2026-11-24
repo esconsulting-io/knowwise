@@ -488,3 +488,16 @@ fn many_incremental_updates_keep_search_correct() {
     assert_eq!(search_disabled(&index, "round").total_hits, 5);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_cancelled_update_is_exit_130() {
+    let root = temp_dir("cancel");
+    fs::write(root.join("a.txt"), "albatross\n").unwrap();
+    let index = Index::create(&root, IndexOptions::default()).unwrap();
+    let opts = UpdateOptions::default();
+    opts.cancel.cancel();
+    let err = index.update(&opts).unwrap_err();
+    assert!(matches!(err, Error::Cancelled));
+    assert_eq!(err.code(), 130);
+    let _ = fs::remove_dir_all(&root);
+}

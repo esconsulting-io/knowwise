@@ -268,15 +268,14 @@ pub fn render_markdown(doc: &Document) -> String {
 /// Fuzz entry. Never panics; extraction failures are discarded.
 #[cfg(feature = "fuzzing")]
 pub fn fuzz_input(label: &str, bytes: &[u8]) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let detected = sniff::detect_bytes(label, bytes);
-        let dir = std::env::temp_dir().join(format!("kw-fuzz-{}-{}", std::process::id(), label));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(label);
-        if std::fs::write(&path, bytes).is_ok() {
-            let _ = extract_path(&path, &ExtractOptions::default());
-            let _ = std::fs::remove_file(&path);
-        }
-        let _ = detected;
-    }));
+    // No catch_unwind here: a panic in an extractor is exactly what the
+    // fuzzer must report. (The indexer catches panics in `extract_bounded`.)
+    let _ = sniff::detect_bytes(label, bytes);
+    let dir = std::env::temp_dir().join(format!("kw-fuzz-{}-{}", std::process::id(), label));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(label);
+    if std::fs::write(&path, bytes).is_ok() {
+        let _ = extract_path(&path, &ExtractOptions::default());
+        let _ = std::fs::remove_file(&path);
+    }
 }

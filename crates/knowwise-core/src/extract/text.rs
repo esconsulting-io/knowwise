@@ -20,20 +20,31 @@ pub fn extract_text_file(path: &Path, kind: DocType) -> Extraction {
     };
     let (decoded, _, _) = decode(&bytes);
     let mut doc = Document::new(kind);
-    if kind == DocType::Markdown {
-        doc.title = markdown_title(&decoded);
-    }
-    let outline = if kind == DocType::Markdown {
+    let (outline, underlines) = if kind == DocType::Markdown {
         markdown_outline(&decoded)
     } else {
-        std::collections::BTreeMap::new()
+        Default::default()
     };
+    if kind == DocType::Markdown {
+        // The first level-1 heading the parser saw (so `# x` inside a code
+        // fence is not a title).
+        doc.title = outline
+            .values()
+            .find(|(level, _)| *level == 1)
+            .map(|(_, title)| normalize_text(title))
+            .unwrap_or_default();
+    }
     let mut heading: Vec<String> = Vec::new();
     let mut line_no = 1u32;
     for line in split_lines(&decoded) {
         let trimmed_end = line.trim_end_matches(['\r', '\n']);
         let text = normalize_text(trimmed_end);
         if kind == DocType::Markdown {
+            // The `====` / `----` line under a setext heading is not text.
+            if underlines.contains(&line_no) {
+                line_no += 1;
+                continue;
+            }
             if let Some((level, title)) = outline.get(&line_no).cloned() {
                 heading.truncate(level.saturating_sub(1) as usize);
                 heading.push(title.clone());
@@ -135,31 +146,77 @@ fn split_lines(text: &str) -> Vec<&str> {
     lines
 }
 
-fn markdown_outline(text: &str) -> std::collections::BTreeMap<u32, (u8, String)> {
-    use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
+type Outline = (
+    std::collections::BTreeMap<u32, (u8, String)>,
+    std::collections::HashSet<u32>,
+);
+
+/// Headings by 1-based line, plus the underline lines of setext headings.
+/// Line numbers follow `split_lines` (`\n`, `\r\n`, or a lone `\r`) and are
+/// counted incrementally, so the cost is linear in the file size.
+fn markdown_outline(text: &str) -> Outline {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     let mut out = std::collections::BTreeMap::new();
+    let mut underlines = std::collections::HashSet::new();
     let mut open: Option<(u8, std::ops::Range<usize>)> = None;
+    let mut counted_to = 0usize;
+    let mut line = 1u32;
     for (event, range) in Parser::new(text).into_offset_iter() {
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
                 open = Some((heading_level(level), range));
             }
             Event::End(TagEnd::Heading(_)) => {
-                if let Some((level, range)) = open.take() {
-                    let line =
-                        text[..range.start].bytes().filter(|b| *b == b'\n').count() as u32 + 1;
-                    let raw = text.get(range).unwrap_or("").trim();
-                    let title = raw.trim_start_matches('#').trim().to_string();
-                    if !title.is_empty() {
-                        out.insert(line, (level, title));
+                let Some((level, range)) = open.take() else {
+                    continue;
+                };
+                if range.start >= counted_to {
+                    line += count_breaks(&text.as_bytes()[counted_to..range.start]);
+                    counted_to = range.start;
+                }
+                let raw = text.get(range).unwrap_or("");
+                let mut raw_lines = raw.lines();
+                let first = raw_lines.next().unwrap_or("").trim();
+                let extra = raw_lines.filter(|l| !l.trim().is_empty()).count() as u32;
+                let title = strip_atx(first);
+                if !title.is_empty() {
+                    out.insert(line, (level, title));
+                    if extra > 0 {
+                        underlines.insert(line + extra);
                     }
                 }
             }
             _ => {}
         }
     }
-    let _ = HeadingLevel::H1;
-    out
+    (out, underlines)
+}
+
+fn count_breaks(bytes: &[u8]) -> u32 {
+    let mut n = 0u32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => n += 1,
+            b'\r' if bytes.get(i + 1) != Some(&b'\n') => n += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    n
+}
+
+/// `## Title ##` -> `Title`. A closing run of `#` counts only after a space.
+fn strip_atx(line: &str) -> String {
+    let rest = line.trim_start_matches('#').trim();
+    let without_close = rest.trim_end_matches('#');
+    if without_close.len() != rest.len()
+        && (without_close.is_empty() || without_close.ends_with(char::is_whitespace))
+    {
+        without_close.trim().to_string()
+    } else {
+        rest.to_string()
+    }
 }
 
 fn heading_level(level: pulldown_cmark::HeadingLevel) -> u8 {
@@ -174,31 +231,6 @@ fn heading_level(level: pulldown_cmark::HeadingLevel) -> u8 {
     }
 }
 
-fn markdown_heading(line: &str) -> Option<(u8, String)> {
-    let trimmed = line.trim();
-    if !trimmed.starts_with('#') {
-        return None;
-    }
-    let hashes = trimmed.chars().take_while(|c| *c == '#').count();
-    if !(1..=6).contains(&hashes) {
-        return None;
-    }
-    let rest = trimmed[hashes..].trim();
-    if rest.is_empty() {
-        return None;
-    }
-    Some((hashes as u8, rest.to_string()))
-}
-
-fn markdown_title(text: &str) -> String {
-    for line in text.lines() {
-        if let Some((1, title)) = markdown_heading(line) {
-            return normalize_text(&title);
-        }
-    }
-    String::new()
-}
-
 /// Used by the HTML charset path. `label` is an encoding name such as `windows-1252`.
 pub fn decode_with_label(bytes: &[u8], label: Option<&str>) -> String {
     if let Some(label) = label {
@@ -208,4 +240,21 @@ pub fn decode_with_label(bytes: &[u8], label: Option<&str>) -> String {
         }
     }
     decode(bytes).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outline_handles_setext_closing_hashes_and_cr_only_files() {
+        let (outline, underlines) =
+            markdown_outline("Intro\n=====\n\ntext\n\n## Usage ##\n\n```\n# not a heading\n```\n");
+        assert_eq!(outline.get(&1), Some(&(1, "Intro".to_string())));
+        assert!(underlines.contains(&2));
+        assert_eq!(outline.get(&6), Some(&(2, "Usage".to_string())));
+        assert_eq!(outline.len(), 2);
+        let (outline, _) = markdown_outline("# One\rbody\r## Two\r");
+        assert_eq!(outline.get(&3), Some(&(2, "Two".to_string())));
+    }
 }

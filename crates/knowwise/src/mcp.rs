@@ -1,25 +1,37 @@
 //! stdio MCP server. Tools call the public library API and nothing else.
+//!
+//! A failed tool call (bad locator, unknown path, a refused `extract`) comes
+//! back as a tool result with `isError: true` and a `knowwise.error/v1` body,
+//! so the model can read it and recover. JSON-RPC errors are reserved for the
+//! server itself failing. Each call follows the client's cancellation and the
+//! server's shutdown through a [`knowwise_core::CancellationToken`].
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use knowwise_core::{
-    CatRef, ExtractOptions, Index, IndexOptions, LocatorSpec, RefreshMode, SearchRequest,
-    SnippetMode, UpdateOptions,
+    parse_types, CancellationToken, CatRef, Index, IndexOptions, RefreshMode, SearchRequest,
+    SnippetMode, ERROR_SCHEMA,
 };
-use rmcp::handler::server::wrapper::{Json, Parameters};
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::CallToolResult;
 use rmcp::schemars::JsonSchema;
-use rmcp::{tool, tool_handler, tool_router, ErrorData, ServerHandler};
-use serde::{Deserialize, Serialize};
+use rmcp::service::RequestContext;
+use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler};
+use serde::Deserialize;
 
 pub struct KnowWiseServer {
     index: Arc<Index>,
+    /// Cancelled when the transport closes, so in-flight work stops instead of
+    /// keeping the process alive.
+    shutdown: tokio_util::sync::CancellationToken,
 }
 
 impl KnowWiseServer {
-    pub fn new(index: Index) -> Self {
+    pub fn new(index: Index, shutdown: tokio_util::sync::CancellationToken) -> Self {
         Self {
             index: Arc::new(index),
+            shutdown,
         }
     }
 }
@@ -28,8 +40,18 @@ impl KnowWiseServer {
 struct SearchParams {
     /// Keywords only. Do not send boolean operators, quotes, phrases, or wildcards.
     query: String,
+    /// Hits to return, 1 to 1000.
     #[serde(default = "default_limit")]
     limit: usize,
+    /// Hits to skip, for paging.
+    #[serde(default)]
+    offset: usize,
+    /// Only these document types, such as `pdf`, `docx`, `markdown`.
+    #[serde(default)]
+    types: Vec<String>,
+    /// Only paths matching these globs, such as `contracts/*.pdf`.
+    #[serde(default)]
+    paths: Vec<String>,
 }
 
 fn default_limit() -> usize {
@@ -46,6 +68,8 @@ struct CatParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ExtractParams {
+    /// A file inside the indexed folder, relative to its root (a hit's `path`
+    /// works as is). Paths outside the folder and secret files are refused.
     path: String,
 }
 
@@ -53,12 +77,6 @@ struct ExtractParams {
 struct IndexParams {
     #[serde(default)]
     rebuild: bool,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-struct ToolError {
-    error: String,
-    message: String,
 }
 
 #[tool_router]
@@ -70,21 +88,30 @@ impl KnowWiseServer {
     async fn search(
         &self,
         Parameters(params): Parameters<SearchParams>,
-    ) -> Result<Json<serde_json::Value>, ErrorData> {
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
         let index = Arc::clone(&self.index);
-        let value = spawn_json(move || {
+        self.run(ctx, move |cancel| {
+            if params.limit == 0 || params.limit > 1000 {
+                return Err(knowwise_core::Error::invalid(
+                    "limit must be between 1 and 1000",
+                ));
+            }
             let mut request = SearchRequest::new(params.query);
-            request.limit = params.limit.min(1000);
+            request.limit = params.limit;
+            request.offset = params.offset;
+            request.path_globs = params.paths;
+            for spec in &params.types {
+                request.types.extend(parse_types(spec)?);
+            }
             request.refresh = RefreshMode::Auto {
                 timeout: std::time::Duration::from_secs(10),
             };
             request.snippet = SnippetMode::Chars(240);
-            index
-                .search(&request)
-                .map(|response| serde_json::to_value(response).unwrap_or(serde_json::Value::Null))
+            request.cancel = cancel;
+            to_value(index.search(&request)?)
         })
-        .await?;
-        Ok(Json(value))
+        .await
     }
 
     #[tool(
@@ -94,98 +121,113 @@ impl KnowWiseServer {
     async fn cat(
         &self,
         Parameters(params): Parameters<CatParams>,
-    ) -> Result<Json<serde_json::Value>, ErrorData> {
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
         let index = Arc::clone(&self.index);
-        let value = spawn_json(move || {
-            let reference =
-                parse_cat_ref(&params.reference).map_err(knowwise_core::Error::invalid)?;
-            index
-                .cat(&reference, params.context)
-                .map(|result| serde_json::to_value(result).unwrap_or(serde_json::Value::Null))
+        self.run(ctx, move |_| {
+            let reference = CatRef::parse(&params.reference)?;
+            to_value(index.cat(&reference, params.context)?)
         })
-        .await?;
-        Ok(Json(value))
+        .await
     }
 
     #[tool(
         name = "extract",
-        description = "Extract one file to the KnowWise document model without using the index."
+        description = "Extract one file inside the indexed folder to the KnowWise document model. The path is relative to the folder root. Files outside the folder, secret files, and ignored directories are refused."
     )]
     async fn extract(
         &self,
         Parameters(params): Parameters<ExtractParams>,
-    ) -> Result<Json<serde_json::Value>, ErrorData> {
-        let path = params.path;
-        let value = spawn_json(move || {
-            knowwise_core::extract(path, &ExtractOptions::default())
-                .map(|doc| serde_json::to_value(doc).unwrap_or(serde_json::Value::Null))
-        })
-        .await?;
-        Ok(Json(value))
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let index = Arc::clone(&self.index);
+        self.run(ctx, move |_| to_value(index.extract_file(&params.path)?))
+            .await
     }
 
     #[tool(
         name = "status",
         description = "Report index size, document counts, and whether the tree has changed since the last update."
     )]
-    async fn status(&self) -> Result<Json<serde_json::Value>, ErrorData> {
+    async fn status(&self, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
         let index = Arc::clone(&self.index);
-        let value = spawn_json(move || {
-            index
-                .status()
-                .map(|report| serde_json::to_value(report).unwrap_or(serde_json::Value::Null))
-        })
-        .await?;
-        Ok(Json(value))
+        self.run(ctx, move |_| to_value(index.status()?)).await
     }
 
     #[tool(
         name = "index",
-        description = "Incrementally update the index for the opened folder (`knowwise up`)."
+        description = "Incrementally update the index for the opened folder (`knowwise up`), keeping the settings it was built with."
     )]
     async fn index(
         &self,
         Parameters(params): Parameters<IndexParams>,
-    ) -> Result<Json<serde_json::Value>, ErrorData> {
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
         let index = Arc::clone(&self.index);
-        let value = spawn_json(move || {
-            let opts = UpdateOptions {
-                rebuild: params.rebuild,
-                ..UpdateOptions::default()
-            };
-            index
-                .update(&opts)
-                .map(|report| serde_json::to_value(report).unwrap_or(serde_json::Value::Null))
+        self.run(ctx, move |cancel| {
+            // Keep the settings the index was built with (`up --include`,
+            // `--types`, walk flags). The defaults would rebuild it.
+            let mut opts = index.saved_options();
+            opts.rebuild = params.rebuild;
+            opts.cancel = cancel;
+            to_value(index.update(&opts)?)
         })
-        .await?;
-        Ok(Json(value))
+        .await
     }
 }
 
 #[tool_handler(
     name = "KnowWise",
-    version = "0.2.0",
     instructions = "Keyword search over a local folder. Queries are keywords only: no boolean operators, quotes, or wildcards."
 )]
 impl ServerHandler for KnowWiseServer {}
 
-async fn spawn_json(
-    work: impl FnOnce() -> knowwise_core::Result<serde_json::Value> + Send + 'static,
-) -> Result<serde_json::Value, ErrorData> {
-    let joined = tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|err| ErrorData::internal_error(err.to_string(), None))?;
-    match joined {
-        Ok(value) => Ok(value),
-        Err(err) => Err(ErrorData::internal_error(
-            serde_json::to_string(&ToolError {
-                error: err.name().to_string(),
-                message: err.to_string(),
+impl KnowWiseServer {
+    /// Run blocking library work off the async runtime. The work gets a
+    /// cancellation token that trips when the client cancels this request or
+    /// the server shuts down. Library errors become `isError` tool results.
+    async fn run(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        work: impl FnOnce(CancellationToken) -> knowwise_core::Result<serde_json::Value>
+            + Send
+            + 'static,
+    ) -> Result<CallToolResult, ErrorData> {
+        let cancel = CancellationToken::new();
+        let watcher = {
+            let cancel = cancel.clone();
+            let request = ctx.ct.clone();
+            let shutdown = self.shutdown.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = request.cancelled() => {}
+                    _ = shutdown.cancelled() => {}
+                }
+                cancel.cancel();
             })
-            .unwrap_or_else(|_| err.to_string()),
-            None,
-        )),
+        };
+        let joined = tokio::task::spawn_blocking(move || work(cancel)).await;
+        watcher.abort();
+        match joined {
+            Ok(Ok(value)) => Ok(CallToolResult::structured(value)),
+            Ok(Err(err)) => Ok(CallToolResult::structured_error(error_body(&err))),
+            Err(err) => Err(ErrorData::internal_error(err.to_string(), None)),
+        }
     }
+}
+
+fn to_value<T: serde::Serialize>(value: T) -> knowwise_core::Result<serde_json::Value> {
+    serde_json::to_value(value).map_err(|err| knowwise_core::Error::internal(err.to_string()))
+}
+
+/// The same `knowwise.error/v1` body the CLI prints.
+fn error_body(err: &knowwise_core::Error) -> serde_json::Value {
+    serde_json::json!({
+        "schema": ERROR_SCHEMA,
+        "error": err.name(),
+        "message": err.to_string(),
+        "hint": err.hint(),
+    })
 }
 
 pub fn create_index(root: PathBuf, index_dir: Option<PathBuf>) -> knowwise_core::Result<Index> {
@@ -196,46 +238,17 @@ pub fn create_index(root: PathBuf, index_dir: Option<PathBuf>) -> knowwise_core:
     Index::create(root, options)
 }
 
-fn parse_cat_ref(reference: &str) -> Result<CatRef, String> {
-    if let Some(rest) = reference.strip_prefix("h_") {
-        if rest.contains(':') {
-            return Ok(CatRef::HitId(reference.to_string()));
-        }
-    }
-    if let Some((path, spec)) = reference.split_once('#') {
-        let spec = parse_spec(spec)?;
-        return Ok(CatRef::Located {
-            path: path.to_string(),
-            spec,
-        });
-    }
-    Ok(CatRef::Path(reference.to_string()))
-}
-
-fn parse_spec(spec: &str) -> Result<LocatorSpec, String> {
-    let (kind, value) = spec
-        .split_once('=')
-        .ok_or_else(|| format!("locator must look like page=1, got {spec}"))?;
-    let n: u32 = value
-        .parse()
-        .map_err(|_| format!("locator value is not a number: {spec}"))?;
-    Ok(match kind {
-        "page" => LocatorSpec::Page(n),
-        "paragraph" => LocatorSpec::Paragraph(n),
-        "line" => LocatorSpec::Line(n),
-        "slide" => LocatorSpec::Slide(n),
-        other => return Err(format!("unknown locator `{other}`")),
-    })
-}
-
 pub async fn serve(index: Index) -> Result<(), String> {
     use rmcp::transport::io::stdio_pipes;
     use rmcp::ServiceExt;
-    let server = KnowWiseServer::new(index);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let server = KnowWiseServer::new(index, shutdown.clone());
     let running = server
         .serve(stdio_pipes())
         .await
         .map_err(|err| err.to_string())?;
-    running.waiting().await.map_err(|err| err.to_string())?;
-    Ok(())
+    let result = running.waiting().await.map_err(|err| err.to_string());
+    // The client is gone: stop any update or refresh still running.
+    shutdown.cancel();
+    result.map(|_| ())
 }

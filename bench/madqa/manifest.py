@@ -20,18 +20,29 @@ def knowwise_version(binary: str) -> str:
     return (proc.stdout or proc.stderr).strip()
 
 
-def write_manifest(path: Path, binary: str, variant: str, model: str, prompt: str) -> None:
+def write_manifest(
+    path: Path,
+    binary: str,
+    variant: str,
+    model: str,
+    prompt: str,
+    k: int,
+    rounds: int,
+) -> None:
+    """Record the run as it was made: `k` hits per search and `rounds` searches
+    per question. The paper and official defaults are kept for comparison."""
     body = {
         "madqa_commit": MADQA_COMMIT,
         "hf_revision": HF_REVISION,
         "knowwise": knowwise_version(binary),
         "variant": variant,
         "model": model,
-        "T": PAPER_T,
-        "k": PAPER_K,
+        "T": rounds,
+        "k": k,
+        "paper": {"T": PAPER_T, "k": PAPER_K},
         "official_cli_defaults": {"T": OFFICIAL_CLI_T, "k": OFFICIAL_CLI_K},
         "temperature": 0,
         "prompt": prompt,
-        "note": "Paper uses T=10 k=5. The official sample CLI defaults are T=5 k=3.",
+        "note": "T is the number of searches each question made in this run. The paper uses T=10 k=5; the official sample CLI uses T=5 k=3.",
     }
     path.write_text(json.dumps(body, indent=2) + "\n")

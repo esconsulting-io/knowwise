@@ -19,13 +19,26 @@ def load_jsonl(path: Path) -> list[dict]:
     return rows
 
 
+def cited_page(cite: dict) -> int | None:
+    """The cited page, or None. `page` wins over `page_number`, and 0 is a page
+    value, not a missing one."""
+    for key in ("page", "page_number"):
+        value = cite.get(key)
+        if value is None:
+            continue
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 def citation_hits(result: dict, gold: dict) -> bool:
     want_file = gold.get("file") or gold.get("document")
     want_page = int(gold["page"])
     for cite in result.get("citations") or []:
         got_file = cite.get("file") or cite.get("document")
-        got_page = cite.get("page") or cite.get("page_number")
-        if got_file == want_file and int(got_page) == want_page:
+        if got_file == want_file and cited_page(cite) == want_page:
             return True
     return False
 

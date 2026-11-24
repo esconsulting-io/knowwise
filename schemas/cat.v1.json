@@ -1,0 +1,290 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://knowwise.dev/schemas/cat.v1.json",
+  "type": "object",
+  "required": [
+    "schema",
+    "path",
+    "locator",
+    "markdown"
+  ],
+  "properties": {
+    "schema": {
+      "const": "knowwise.cat/v1"
+    },
+    "path": {
+      "type": "string"
+    },
+    "hit_id": {
+      "type": "string",
+      "pattern": "^h_[0-9a-f]{8,}:[0-9]+$"
+    },
+    "locator": {
+      "$ref": "#/$defs/locator"
+    },
+    "markdown": {
+      "type": "string"
+    }
+  },
+  "$defs": {
+    "locator": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "text",
+            "markdown",
+            "html",
+            "pdf",
+            "docx",
+            "pptx",
+            "pages",
+            "key"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "text"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "line_start",
+              "line_end"
+            ],
+            "properties": {
+              "line_start": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "line_end": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "markdown"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "line_start",
+              "line_end",
+              "heading_path"
+            ],
+            "properties": {
+              "line_start": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "line_end": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "heading_path": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "html"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "line_start",
+              "line_end",
+              "heading_path"
+            ],
+            "properties": {
+              "line_start": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "line_end": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "byte_start": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "byte_end": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "heading_path": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "title": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "pdf"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "page",
+              "line_start",
+              "line_end"
+            ],
+            "properties": {
+              "page": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "page_label": {
+                "type": "string"
+              },
+              "line_start": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "line_end": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "docx"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "paragraph_start",
+              "paragraph_end"
+            ],
+            "properties": {
+              "paragraph_start": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "paragraph_end": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "part": {
+                "type": "string"
+              },
+              "table": {
+                "type": "object",
+                "required": [
+                  "index",
+                  "row",
+                  "col"
+                ],
+                "properties": {
+                  "index": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "row": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "col": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              },
+              "page_hint": {
+                "type": "object",
+                "required": [
+                  "page",
+                  "approximate"
+                ],
+                "properties": {
+                  "page": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "approximate": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "pptx"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "slide",
+              "paragraph_start",
+              "paragraph_end",
+              "notes"
+            ],
+            "properties": {
+              "slide": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "shape": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "paragraph_start": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "paragraph_end": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "notes": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

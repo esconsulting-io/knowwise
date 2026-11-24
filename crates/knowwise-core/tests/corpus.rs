@@ -436,6 +436,16 @@ fn refresh_skips_a_held_lock_and_a_readonly_dir() {
     use std::os::unix::fs::PermissionsExt;
     let index_dir = root.join(".knowwise");
     fs::set_permissions(&index_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    // Root (as in many containers) can write a 0555 directory, so there is no
+    // read-only state to observe. Skip that half instead of failing.
+    let probe = index_dir.join("probe-write");
+    if fs::write(&probe, b"x").is_ok() {
+        let _ = fs::remove_file(&probe);
+        fs::set_permissions(&index_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!("skipping the read-only half: this user can write a 0555 directory");
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
     fs::write(root.join("readme.txt"), "indemnification while readonly\n").unwrap();
     let readonly = index.search(&request).unwrap();
     assert_eq!(readonly.refresh.status, RefreshStatus::SkippedReadonly);

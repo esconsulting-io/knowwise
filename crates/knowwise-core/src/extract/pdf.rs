@@ -113,22 +113,18 @@ fn lines_from_spans(spans: Vec<TextSpan>) -> Vec<String> {
         return Vec::new();
     }
     spans.sort_by(|a, b| a.bbox.x.total_cmp(&b.bbox.x));
+    // The right edge of the open column is kept as a running maximum, so
+    // grouping is linear in spans rather than quadratic.
     let mut columns: Vec<Vec<TextSpan>> = Vec::new();
+    let mut right = f32::MIN;
     for span in spans {
-        let start_new = match columns.last() {
-            Some(col) => {
-                let right = col
-                    .iter()
-                    .map(|s| s.bbox.x + s.bbox.width.max(0.0))
-                    .fold(f32::MIN, f32::max);
-                span.bbox.x > right + 36.0
-            }
-            None => true,
-        };
-        if start_new {
+        let span_right = span.bbox.x + span.bbox.width.max(0.0);
+        if columns.is_empty() || span.bbox.x > right + 36.0 {
             columns.push(vec![span]);
+            right = span_right;
         } else if let Some(col) = columns.last_mut() {
             col.push(span);
+            right = right.max(span_right);
         }
     }
     let mut lines = Vec::new();

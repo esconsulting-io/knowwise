@@ -9,13 +9,28 @@ use cfb::CompoundFile;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
+/// Files only this generator writes. A non-empty directory is replaced only
+/// when it already holds them, so a mistyped path is never deleted.
+const MARKERS: &[&str] = &["agreement.pdf", "contract.docx", "deck.pptx", "guide.md"];
+
 fn main() {
-    let out = PathBuf::from(
-        std::env::args()
-            .nth(1)
-            .unwrap_or_else(|| "fixtures/corpus".into()),
-    );
+    let Some(arg) = std::env::args().nth(1) else {
+        eprintln!("usage: fixture-gen <output-dir>   (the committed corpus is fixtures/corpus)");
+        std::process::exit(2);
+    };
+    let out = PathBuf::from(arg);
     if out.exists() {
+        let empty = std::fs::read_dir(&out)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        let ours = MARKERS.iter().all(|name| out.join(name).is_file());
+        if !empty && !ours {
+            eprintln!(
+                "refusing to replace {}: it is not empty and is not a generated corpus",
+                out.display()
+            );
+            std::process::exit(2);
+        }
         std::fs::remove_dir_all(&out).unwrap();
     }
     std::fs::create_dir_all(&out).unwrap();
@@ -115,7 +130,7 @@ fn main() {
     let link = out.join("link-to-readme.txt");
     #[cfg(unix)]
     {
-        let _ = std::os::unix::fs::symlink("readme.txt", &link);
+        std::os::unix::fs::symlink("readme.txt", &link).expect("create link-to-readme.txt");
     }
     #[cfg(not(unix))]
     {

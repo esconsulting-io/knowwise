@@ -1,7 +1,21 @@
 //! Pack blocks into retrieval chunks and remember which source lines they cover.
 
-use crate::model::{Block, BlockKind, Locator, CHUNK_MAX_TOKENS, CHUNK_MIN_TOKENS};
+use serde::{Deserialize, Serialize};
+
+use crate::model::{Block, BlockKind, Locator, CHUNK_MAX_TOKENS};
 use crate::normalize::token_count;
+
+/// Where a run of chunk lines came from. A chunk joins several blocks, and
+/// the extractors skip blank lines and empty paragraphs, so chunk line `k` is
+/// not source line `start + k`. Narrowing a hit maps through these spans.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineSpan {
+    /// First chunk-local line of this span, 0-based.
+    pub first: u32,
+    /// Number of chunk lines in this span (at least 1).
+    pub lines: u32,
+    pub locator: Locator,
+}
 
 #[derive(Debug, Clone)]
 pub struct ChunkDraft {
@@ -13,6 +27,7 @@ pub struct ChunkDraft {
     pub block_end: u32,
     pub title: String,
     pub locator: Locator,
+    pub line_map: Vec<LineSpan>,
 }
 
 #[derive(Debug, Clone)]
@@ -53,9 +68,9 @@ pub fn chunk_document(blocks: &[Block], doc_title: &str) -> (String, Vec<ChunkDr
             .last()
             .map(|j| pieces[*j].container == piece.container)
             .unwrap_or(false);
-        if !current.is_empty()
-            && (!same || tokens >= CHUNK_MIN_TOKENS || tokens + t > CHUNK_MAX_TOKENS)
-        {
+        // Pack greedily up to CHUNK_MAX_TOKENS. A chunk never crosses a
+        // container (page, slide, part, heading).
+        if !current.is_empty() && (!same || tokens + t > CHUNK_MAX_TOKENS) {
             groups.push(std::mem::take(&mut current));
             tokens = 0;
         }
@@ -82,6 +97,15 @@ pub fn chunk_document(blocks: &[Block], doc_title: &str) -> (String, Vec<ChunkDr
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| doc_title.to_string());
         let locator = merge_range(&pieces[start_piece].locator, &pieces[end_piece].locator);
+        let first_line = line_of_piece[start_piece].0;
+        let line_map = group
+            .iter()
+            .map(|i| LineSpan {
+                first: line_of_piece[*i].0 - first_line,
+                lines: line_of_piece[*i].1 - line_of_piece[*i].0 + 1,
+                locator: pieces[*i].locator.clone(),
+            })
+            .collect();
         chunks.push(ChunkDraft {
             ordinal: ordinal as u32,
             text,
@@ -91,6 +115,7 @@ pub fn chunk_document(blocks: &[Block], doc_title: &str) -> (String, Vec<ChunkDr
             block_end: pieces[end_piece].source_index,
             title,
             locator,
+            line_map,
         });
     }
     (extracted, chunks)
@@ -112,58 +137,76 @@ fn split_large(blocks: &[Block]) -> Vec<Piece> {
         }
         let mut buf = String::new();
         let mut buf_tokens = 0u32;
-        let flush = |buf: &mut String, out: &mut Vec<Piece>| {
+        // Block-local line offsets of the buffered lines.
+        let mut buf_first = 0u32;
+        let mut buf_last = 0u32;
+        let flush = |buf: &mut String, first: u32, last: u32, out: &mut Vec<Piece>| {
             if buf.is_empty() {
                 return;
             }
             let mut cloned = block.clone();
             cloned.text = std::mem::take(buf);
+            cloned.locator = sub_locator(&block.locator, first, last);
             out.push(piece_from(&cloned, idx as u32));
         };
-        for line in block.text.split('\n') {
+        for (offset, line) in block.text.split('\n').enumerate() {
+            let offset = offset as u32;
             let line_tokens = token_count(line).max(1);
             if line_tokens > CHUNK_MAX_TOKENS {
-                flush(&mut buf, &mut out);
+                flush(&mut buf, buf_first, buf_last, &mut out);
                 buf_tokens = 0;
                 for word_chunk in split_words(line, CHUNK_MAX_TOKENS) {
                     let mut cloned = block.clone();
                     cloned.text = word_chunk;
+                    cloned.locator = sub_locator(&block.locator, offset, offset);
                     out.push(piece_from(&cloned, idx as u32));
                 }
                 continue;
             }
             if buf_tokens + line_tokens > CHUNK_MAX_TOKENS && !buf.is_empty() {
-                flush(&mut buf, &mut out);
+                flush(&mut buf, buf_first, buf_last, &mut out);
                 buf_tokens = 0;
             }
-            if !buf.is_empty() {
+            if buf.is_empty() {
+                buf_first = offset;
+            } else {
                 buf.push('\n');
             }
             buf.push_str(line);
+            buf_last = offset;
             buf_tokens += line_tokens;
         }
-        flush(&mut buf, &mut out);
+        flush(&mut buf, buf_first, buf_last, &mut out);
     }
     out
 }
 
+/// Split one over-long line into pieces of at most `max_tokens` tokens,
+/// counting tokens the way the tokenizer does (UAX #29 words with a letter or
+/// digit). Cuts fall on word boundaries and keep the original text, so a
+/// CJK line or a long `a,b,c,...` run is split too.
 fn split_words(line: &str, max_tokens: u32) -> Vec<String> {
+    use unicode_segmentation::UnicodeSegmentation;
     let mut out = Vec::new();
-    let mut cur = String::new();
+    let mut start = 0usize;
     let mut n = 0u32;
-    for word in line.split_whitespace() {
-        if n >= max_tokens && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
+    for (offset, segment) in line.split_word_bound_indices() {
+        if !segment.chars().any(|c| c.is_alphanumeric()) {
+            continue;
+        }
+        if n >= max_tokens {
+            let piece = line[start..offset].trim();
+            if !piece.is_empty() {
+                out.push(piece.to_string());
+            }
+            start = offset;
             n = 0;
         }
-        if !cur.is_empty() {
-            cur.push(' ');
-        }
-        cur.push_str(word);
         n += 1;
     }
-    if !cur.is_empty() {
-        out.push(cur);
+    let rest = line[start..].trim();
+    if !rest.is_empty() {
+        out.push(rest.to_string());
     }
     out
 }
@@ -286,18 +329,13 @@ fn merge_range(start: &Locator, end: &Locator) -> Locator {
     }
 }
 
-/// Narrow a locator to a 1-based line window inside a contiguous chunk.
-pub fn narrow_locator(
-    locator: &Locator,
-    chunk_line_start: u32,
-    window_start: u32,
-    window_end: u32,
-) -> Locator {
-    let offset = window_start.saturating_sub(chunk_line_start);
-    let span = window_end.saturating_sub(window_start);
-    let mut narrowed = locator.clone();
-    let shift = |start: u32| start.saturating_add(offset);
-    match &mut narrowed {
+/// The part of a block's locator covering block-local lines `first..=last`
+/// (0-based). Line-addressed locators (text, Markdown, HTML, PDF) are shifted
+/// and clamped to the block. A DOCX or PPTX paragraph is atomic, so a line
+/// inside it keeps the paragraph's locator.
+pub fn sub_locator(locator: &Locator, first: u32, last: u32) -> Locator {
+    let mut out = locator.clone();
+    let narrowed = match &mut out {
         Locator::Text {
             line_start,
             line_end,
@@ -311,68 +349,78 @@ pub fn narrow_locator(
             line_start,
             line_end,
             ..
-        } => {
-            let s = shift(*line_start);
-            *line_start = s;
-            *line_end = s.saturating_add(span);
         }
-        Locator::Pdf {
+        | Locator::Pdf {
             line_start,
             line_end,
             ..
         } => {
-            let s = shift(*line_start);
+            let block_end = (*line_end).max(*line_start);
+            let s = line_start.saturating_add(first).min(block_end);
+            let e = line_start.saturating_add(last).clamp(s, block_end);
+            let narrowed = s != *line_start || e != block_end;
             *line_start = s;
-            *line_end = s.saturating_add(span);
+            *line_end = e;
+            narrowed
         }
-        Locator::Docx {
-            paragraph_start,
-            paragraph_end,
+        _ => false,
+    };
+    // Byte offsets describe the whole block, not a narrowed part of it.
+    if narrowed {
+        if let Locator::Html {
+            byte_start,
+            byte_end,
             ..
-        } => {
-            let s = shift(*paragraph_start);
-            *paragraph_start = s;
-            *paragraph_end = s.saturating_add(span);
-        }
-        Locator::Pptx {
-            paragraph_start,
-            paragraph_end,
-            ..
-        } => {
-            let s = shift(*paragraph_start);
-            *paragraph_start = s;
-            *paragraph_end = s.saturating_add(span);
-        }
-        Locator::Pages { .. } | Locator::Key { .. } => {}
-    }
-    // Byte offsets on a narrowed HTML window are no longer the whole chunk.
-    if let Locator::Html {
-        byte_start,
-        byte_end,
-        line_start,
-        line_end,
-        ..
-    } = &mut narrowed
-    {
-        if offset > 0 || *line_end < locator_line_end(locator) {
-            let _ = (*line_start, *line_end);
+        } = &mut out
+        {
             *byte_start = None;
             *byte_end = None;
         }
     }
-    narrowed
+    out
 }
 
-fn locator_line_end(locator: &Locator) -> u32 {
-    match locator {
-        Locator::Text { line_end, .. }
-        | Locator::Markdown { line_end, .. }
-        | Locator::Html { line_end, .. }
-        | Locator::Pdf { line_end, .. } => *line_end,
-        Locator::Docx { paragraph_end, .. } => *paragraph_end,
-        Locator::Pptx { paragraph_end, .. } => *paragraph_end,
-        _ => 0,
+/// Narrow a chunk's locator to the chunk-local window `window_start..=window_end`
+/// (1-based), mapping through the chunk's line spans. Without spans the
+/// chunk locator is returned unchanged.
+pub fn narrow_locator(
+    locator: &Locator,
+    line_map: &[LineSpan],
+    window_start: u32,
+    window_end: u32,
+) -> Locator {
+    let find = |line: u32| -> Option<(&LineSpan, u32)> {
+        let line0 = line.saturating_sub(1);
+        line_map
+            .iter()
+            .rev()
+            .find(|span| span.first <= line0)
+            .map(|span| (span, (line0 - span.first).min(span.lines.saturating_sub(1))))
+    };
+    let (Some((start_span, start_off)), Some((end_span, end_off))) =
+        (find(window_start), find(window_end.max(window_start)))
+    else {
+        return locator.clone();
+    };
+    if std::ptr::eq(start_span, end_span) {
+        return sub_locator(&start_span.locator, start_off, end_off);
     }
+    let first = sub_locator(&start_span.locator, start_off, u32::MAX);
+    let last = sub_locator(&end_span.locator, 0, end_off);
+    // Byte offsets survive the merge only from whole blocks at either end.
+    let mut merged = merge_range(&first, &last);
+    if let Locator::Html {
+        byte_start,
+        byte_end,
+        ..
+    } = &mut merged
+    {
+        if byte_start.is_none() || byte_end.is_none() {
+            *byte_start = None;
+            *byte_end = None;
+        }
+    }
+    merged
 }
 
 /// Best inclusive line window inside `lines` (chunk-local, 0-based indexes returned as 1-based).
@@ -426,6 +474,21 @@ mod tests {
             kind: BlockKind::Paragraph,
             container: container.into(),
         }
+    }
+
+    #[test]
+    fn long_lines_split_on_word_boundaries_by_token_count() {
+        let cjk = "\u{6f22}".repeat(1200);
+        let pieces = split_words(&cjk, 512);
+        assert!(pieces.len() >= 3, "{}", pieces.len());
+        assert!(pieces.iter().all(|p| token_count(p) <= 512));
+        let csv = (0..1100)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let pieces = split_words(&csv, 512);
+        assert_eq!(pieces.len(), 3);
+        assert!(pieces.iter().all(|p| token_count(p) <= 512));
     }
 
     #[test]

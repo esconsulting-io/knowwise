@@ -3,15 +3,18 @@
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, TermQuery};
+use tantivy::query::{
+    BooleanQuery, BoostQuery, ConstScoreQuery, Occur, Query, TermQuery, TermSetQuery,
+};
 use tantivy::schema::{
-    IndexRecordOption, NumericOptions, Schema, TextFieldIndexing, TextOptions, Value, INDEXED,
-    STORED, STRING,
+    IndexRecordOption, NumericOptions, Schema, TextFieldIndexing, TextOptions, Value, FAST,
+    INDEXED, STORED, STRING,
 };
 use tantivy::{IndexReader, IndexWriter, TantivyDocument, Term};
 
@@ -28,6 +31,8 @@ use crate::tokenize;
 
 const HIT_CAP: usize = 10_000;
 const BATCH: usize = 32;
+/// Above this many segments an update merges them all into one.
+const MAX_SEGMENTS: usize = 8;
 
 struct Fields {
     body: tantivy::schema::Field,
@@ -43,6 +48,8 @@ struct Fields {
     block_start: tantivy::schema::Field,
     block_end: tantivy::schema::Field,
     best_effort: tantivy::schema::Field,
+    content_hash: tantivy::schema::Field,
+    line_map: tantivy::schema::Field,
 }
 
 /// A KnowWise index. `Send + Sync`. The CLI and MCP server share one.
@@ -65,6 +72,7 @@ struct Fields {
 /// let _ = std::fs::remove_dir_all(&dir);
 /// # Ok(())
 /// # }
+/// # demo().unwrap();
 /// ```
 pub struct Index {
     root: PathBuf,
@@ -72,6 +80,9 @@ pub struct Index {
     tantivy: Mutex<Option<tantivy::Index>>,
     reader: Mutex<Option<IndexReader>>,
     fields: Fields,
+    /// The on-disk index is an older format or tokenizer. Its tantivy data is
+    /// not opened; the next `update` rebuilds it.
+    needs_rebuild: AtomicBool,
 }
 
 impl Index {
@@ -91,9 +102,7 @@ impl Index {
             .index_dir
             .clone()
             .unwrap_or_else(|| root.join(".knowwise"));
-        std::fs::create_dir_all(&index_dir)?;
-        discover::restrict_dir(&index_dir);
-        let _ = std::fs::write(index_dir.join(".gitignore"), "*\n");
+        prepare_index_dir(&root, &index_dir)?;
         if discover::dir_is_world_readable(&index_dir) {
             tracing::warn!("index directory {} is world-readable", index_dir.display());
         }
@@ -124,7 +133,24 @@ impl Index {
                 };
                 match discover_index(&start) {
                     Some(dir) => {
-                        let root = store::read_root_json(&dir)?;
+                        // A discovered `.knowwise` indexes the folder that holds
+                        // it. `root.json` is not trusted here: a cloned tree could
+                        // ship one pointing at the home directory, and a moved
+                        // folder would point at the old location.
+                        let root = dir
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .ok_or_else(|| no_index(start.clone()))?;
+                        if let Ok(recorded) = store::read_root_json(&dir) {
+                            if recorded != root {
+                                tracing::warn!(
+                                    "{} records root {}; using {}",
+                                    dir.join("root.json").display(),
+                                    recorded.display(),
+                                    root.display()
+                                );
+                            }
+                        }
                         Self::open_dir(root, dir)
                     }
                     None => Err(no_index(start)),
@@ -140,12 +166,17 @@ impl Index {
                 reason: format!("index format {} is newer than this build", version.format),
             });
         }
+        let fields = fields_of(build_schema());
         if version.format != INDEX_FORMAT || version.tokenizer != TOKENIZER_ID {
-            return Err(Error::IncompatibleIndex {
-                reason: format!(
-                    "index format {} tokenizer {}",
-                    version.format, version.tokenizer
-                ),
+            // Older or unknown format: leave it closed. `update` rebuilds it,
+            // and search reports it as incompatible until then.
+            return Ok(Self {
+                root,
+                index_dir,
+                tantivy: Mutex::new(None),
+                reader: Mutex::new(None),
+                fields,
+                needs_rebuild: AtomicBool::new(true),
             });
         }
         let tantivy_dir = index_dir.join("tantivy");
@@ -156,7 +187,11 @@ impl Index {
             tantivy::Index::create_in_dir(&tantivy_dir, build_schema()).map_err(tv)?
         };
         tokenize::register(&index);
-        let fields = fields_of(index.schema());
+        if fields_of_checked(&index.schema()).is_none() {
+            return Err(Error::IncompatibleIndex {
+                reason: "tantivy schema does not match this build".into(),
+            });
+        }
         let reader = index.reader().map_err(tv)?;
         Ok(Self {
             root,
@@ -164,7 +199,29 @@ impl Index {
             tantivy: Mutex::new(Some(index)),
             reader: Mutex::new(Some(reader)),
             fields,
+            needs_rebuild: AtomicBool::new(false),
         })
+    }
+
+    /// Update options carrying the settings this index was last built with
+    /// (include flags, types, size limits, walk flags). Run controls such as
+    /// threads and deadlines are the defaults. Use this for any update that
+    /// should keep the index as `up` configured it.
+    pub fn saved_options(&self) -> UpdateOptions {
+        let mut opts = UpdateOptions::default();
+        if let Some(saved) = store::read_options(&self.index_dir) {
+            saved.apply_to(&mut opts);
+        }
+        opts
+    }
+
+    fn incompatible_until_rebuilt(&self) -> Result<()> {
+        if self.needs_rebuild.load(Ordering::SeqCst) {
+            return Err(Error::IncompatibleIndex {
+                reason: "the index was written by an older KnowWise and must be rebuilt".into(),
+            });
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -211,7 +268,10 @@ impl Index {
                 reason: format!("index format {} is newer than this build", version.format),
             });
         }
-        if version.fingerprint != fingerprint || opts.rebuild || version.format != INDEX_FORMAT {
+        let old_format = version.format != INDEX_FORMAT
+            || version.tokenizer != TOKENIZER_ID
+            || self.needs_rebuild.load(Ordering::SeqCst);
+        if version.fingerprint != fingerprint || opts.rebuild || old_format {
             if opts.no_auto_rebuild && !opts.rebuild {
                 return Err(Error::IncompatibleIndex {
                     reason: "index config fingerprint does not match this invocation".into(),
@@ -229,19 +289,17 @@ impl Index {
         } else {
             store::load_manifest(&self.index_dir).unwrap_or_default()
         };
+        let initial_build = manifest.docs.is_empty();
         let walked = discover::walk(&self.root, Some(&self.index_dir), &opts);
         let mut report = empty_report(&self.root, &self.index_dir, rebuilt, opts.dry_run);
-        for (path, msg) in &walked.errors {
-            let reason = if msg.contains("symlink_loop") {
-                ReasonCode::SymlinkLoop
-            } else if msg.contains("outside_root") {
-                ReasonCode::OutsideRoot
-            } else if msg.contains("Permission") {
-                ReasonCode::PermissionDenied
-            } else {
-                ReasonCode::IoError
-            };
-            push_outcome(&mut report, path, reason, Some(msg.clone()), None);
+        for err in &walked.errors {
+            push_outcome(
+                &mut report,
+                &err.path,
+                err.reason,
+                Some(err.detail.clone()),
+                None,
+            );
         }
         let mut live: HashMap<String, Candidate> = HashMap::new();
         for cand in walked.files {
@@ -307,17 +365,33 @@ impl Index {
             jobs.push(cand.clone());
         }
 
-        let extracted: Vec<(Candidate, std::result::Result<Prepared, FileFail>)> =
-            pool.install(|| {
+        // Files not started before the deadline (or cancellation) are deferred:
+        // they keep their old manifest entry, so the next refresh sees them as
+        // stale and picks them up.
+        let old_paths: std::collections::HashSet<&str> =
+            old_by_hash.values().map(String::as_str).collect();
+        let extracted: Vec<(Candidate, Option<std::result::Result<Prepared, FileFail>>)> = pool
+            .install(|| {
                 jobs.par_iter()
                     .map(|cand| {
-                        let prepared = prepare_file(cand, &opts, &old_by_hash, &self.index_dir);
-                        (cand.clone(), prepared)
+                        if opts.cancel.is_cancelled() || deadline_hit(&opts) {
+                            return (cand.clone(), None);
+                        }
+                        let prepared =
+                            prepare_file(cand, &opts, &old_by_hash, &old_paths, &self.index_dir);
+                        (cand.clone(), Some(prepared))
                     })
                     .collect()
             });
 
+        let mut delete_ids: Vec<String> = pending_delete
+            .iter()
+            .filter_map(|path| manifest.docs.get(path).map(|meta| meta.doc_id.clone()))
+            .collect();
         for (cand, prepared) in extracted {
+            let Some(prepared) = prepared else {
+                continue;
+            };
             match prepared {
                 Ok(item) => {
                     if let Some(meta) = manifest.docs.get(&cand.rel_path) {
@@ -333,6 +407,13 @@ impl Index {
                     to_add.push(item);
                 }
                 Err(fail) => {
+                    // A file that used to index and now fails loses its old
+                    // chunks, so search cannot return text the file no longer has.
+                    if let Some(old) = manifest.docs.get(&cand.rel_path) {
+                        if old.chunks > 0 {
+                            delete_ids.push(old.doc_id.clone());
+                        }
+                    }
                     push_outcome(
                         &mut report,
                         &cand.rel_path,
@@ -345,7 +426,7 @@ impl Index {
                             cand.rel_path.clone(),
                             store::DocMeta {
                                 doc_id: content_id(&cand.rel_path),
-                                content_hash: hash_candidate(&cand).unwrap_or_default(),
+                                content_hash: fail.content_hash.clone().unwrap_or_default(),
                                 size: cand.size,
                                 mtime_ns: cand.mtime_ns,
                                 doc_type: fail.doc_type.unwrap_or_else(|| "text".into()),
@@ -362,14 +443,21 @@ impl Index {
         to_add.sort_by(|a, b| a.meta_path.cmp(&b.meta_path));
         pending_delete.sort();
 
-        if !opts.dry_run {
-            self.commit_changes(&mut manifest, &pending_delete, &to_add, &opts)?;
-        }
+        // Only the adds that reached a tantivy commit are folded into the
+        // manifest. The rest stay at their old entry and are retried.
+        let committed = if opts.dry_run {
+            to_add.len()
+        } else {
+            // A first build or rebuild is merged fully so its segment layout
+            // (and so its scores) do not depend on batch timing.
+            let full = rebuilt || initial_build;
+            self.commit_changes(&delete_ids, &to_add, &opts, full)?
+        };
 
         for path in &pending_delete {
             manifest.docs.remove(path);
         }
-        for item in &to_add {
+        for item in &to_add[..committed] {
             let reason = item.reason;
             let indexed = reason.is_success_index() && item.chunks > 0;
             if indexed {
@@ -401,6 +489,7 @@ impl Index {
         if !opts.dry_run {
             store::store_manifest(&self.index_dir, &manifest)?;
             store::write_version(&self.index_dir, &opts)?;
+            store::write_options(&self.index_dir, &opts)?;
             store::write_config_mirror(&self.index_dir, &opts)?;
             store::write_last_run(&self.index_dir, &report)?;
             self.reload_reader()?;
@@ -421,15 +510,13 @@ impl Index {
 
     /// Freshness from size and mtime. A same-size mtime change is confirmed with the content hash. Directory packages are hashed, because a directory mtime does not cover the files inside.
     pub fn freshness(&self) -> Result<FreshnessReport> {
-        let mut manifest = store::load_manifest(&self.index_dir)?;
-        let opts = UpdateOptions {
-            threads: 1,
-            ..UpdateOptions::default()
-        };
+        let manifest = store::load_manifest(&self.index_dir)?;
+        let mut opts = self.saved_options();
+        opts.threads = 1;
         let walked = discover::walk(&self.root, Some(&self.index_dir), &opts);
         let mut added = 0u64;
         let mut changed = 0u64;
-        let mut healed = false;
+        let mut healed: Vec<(String, String, i64)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for cand in walked.files {
             if cand.ignored_secret || cand.size > opts.max_file_size {
@@ -449,19 +536,15 @@ impl Index {
             if !cand.is_dir_package && meta.size == cand.size {
                 if let Ok(hash) = hash_candidate(&cand) {
                     if hash == meta.content_hash {
-                        let mtime = settled_mtime(&cand);
-                        if let Some(slot) = manifest.docs.get_mut(&cand.rel_path) {
-                            slot.mtime_ns = mtime;
-                        }
-                        healed = true;
+                        healed.push((cand.rel_path.clone(), hash, settled_mtime(&cand)));
                         continue;
                     }
                 }
             }
             changed += 1;
         }
-        if healed {
-            let _ = store::store_manifest(&self.index_dir, &manifest);
+        if !healed.is_empty() {
+            self.heal_mtimes(&healed);
         }
         let deleted = manifest.docs.keys().filter(|p| !seen.contains(*p)).count() as u64;
         Ok(FreshnessReport {
@@ -470,6 +553,35 @@ impl Index {
             files_changed: changed,
             files_deleted: deleted,
         })
+    }
+
+    /// Record revised mtimes for files whose bytes did not change. This runs
+    /// only under the writer lock and against a freshly loaded manifest, so it
+    /// cannot overwrite a manifest a concurrent `up` just wrote. When the lock
+    /// is busy the heal is skipped; the next check repeats it.
+    fn heal_mtimes(&self, healed: &[(String, String, i64)]) {
+        let Ok(_lock) = DirLock::acquire(
+            &self.index_dir.join("lock"),
+            Duration::ZERO,
+            LockFailure::Skip,
+        ) else {
+            return;
+        };
+        let Ok(mut manifest) = store::load_manifest(&self.index_dir) else {
+            return;
+        };
+        let mut changed = false;
+        for (path, hash, mtime) in healed {
+            if let Some(slot) = manifest.docs.get_mut(path) {
+                if &slot.content_hash == hash && slot.mtime_ns != *mtime {
+                    slot.mtime_ns = *mtime;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = store::store_manifest(&self.index_dir, &manifest);
+        }
     }
 
     /// One incremental update, capped by `opts.timeout`.
@@ -487,7 +599,16 @@ impl Index {
                 message: Some("index directory is not writable".into()),
             });
         }
-        let fresh = self.freshness()?;
+        let fresh = if self.needs_rebuild.load(Ordering::SeqCst) {
+            FreshnessReport {
+                stale: true,
+                files_added: 0,
+                files_changed: 0,
+                files_deleted: 0,
+            }
+        } else {
+            self.freshness()?
+        };
         let check_ms = started.elapsed().as_secs_f64() * 1000.0;
         if !fresh.stale {
             return Ok(RefreshInfo {
@@ -513,16 +634,15 @@ impl Index {
                 message: Some("refresh timeout is 0".into()),
             });
         }
-        let mut update = UpdateOptions {
-            threads: opts.threads,
-            no_auto_rebuild: opts.no_auto_rebuild,
-            lock_timeout: opts.timeout,
-            lock_failure: LockFailure::Skip,
-            deadline: Some(Instant::now() + opts.timeout),
-            cancel: opts.cancel.clone(),
-            ..UpdateOptions::default()
-        };
+        // Refresh keeps the settings the index was built with. With the
+        // defaults it would rebuild any index `up` configured differently.
+        let mut update = self.saved_options();
+        update.threads = opts.threads;
+        update.no_auto_rebuild = opts.no_auto_rebuild;
+        update.lock_timeout = opts.timeout;
         update.lock_failure = LockFailure::Skip;
+        update.deadline = Some(Instant::now() + opts.timeout);
+        update.cancel = opts.cancel.clone();
         match self.update(&update) {
             Err(Error::Locked) => Ok(RefreshInfo {
                 status: RefreshStatus::SkippedLocked,
@@ -545,7 +665,7 @@ impl Index {
                 message: Some(err.to_string()),
             }),
             Ok(report) => {
-                let after = self.freshness().unwrap_or(fresh);
+                let after = self.freshness().unwrap_or_else(|_| fresh.clone());
                 let status = if after.stale {
                     RefreshStatus::Partial
                 } else {
@@ -553,9 +673,9 @@ impl Index {
                 };
                 Ok(RefreshInfo {
                     status,
-                    files_added: report.files_indexed,
-                    files_changed: report.files_indexed,
-                    files_deleted: after.files_deleted,
+                    files_added: fresh.files_added.saturating_sub(after.files_added),
+                    files_changed: fresh.files_changed.saturating_sub(after.files_changed),
+                    files_deleted: fresh.files_deleted.saturating_sub(after.files_deleted),
                     files_failed: report.files_failed,
                     check_ms,
                     took_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -585,6 +705,7 @@ impl Index {
             RefreshStatus::NotNeeded | RefreshStatus::Refreshed => Some(false),
             _ => Some(true),
         };
+        self.incompatible_until_rebuilt()?;
         let manifest = store::load_manifest(&self.index_dir)?;
         let (query_terms, hits, total) = self.collect_hits(request, &manifest)?;
         Ok(SearchResponse {
@@ -601,8 +722,29 @@ impl Index {
         })
     }
 
+    /// Extract one file inside the indexed root, for callers that pass paths
+    /// they did not choose themselves (the MCP `extract` tool). Relative paths
+    /// resolve against the root. Paths outside the root (also through a
+    /// symlink), the index directory, secret names, default-ignored
+    /// directories, non-regular files, and files over the saved
+    /// `max_file_size` are refused with [`Error::InvalidRequest`].
+    pub fn extract_file(&self, path: &str) -> Result<Document> {
+        let opts = self.saved_options();
+        let target = discover::confine_path(&self.root, &self.index_dir, path, &opts)?;
+        extract(
+            target,
+            &ExtractOptions {
+                include_comments: opts.include_comments,
+                include_deletions: opts.include_deletions,
+                timeout_per_file: opts.timeout_per_file,
+                memory_limit: opts.memory_limit,
+            },
+        )
+    }
+
     /// Render one hit, or a file position, as Markdown.
     pub fn cat(&self, reference: &CatRef, context: u32) -> Result<CatResult> {
+        self.incompatible_until_rebuilt()?;
         let manifest = store::load_manifest(&self.index_dir)?;
         match reference {
             CatRef::HitId(id) => self.cat_hit(&manifest, id, context),
@@ -667,125 +809,157 @@ impl Index {
         Ok(())
     }
 
+    /// A clone of the open tantivy index. The handle is an `Arc`, so callers
+    /// work without holding the mutex: a long commit does not block search.
+    fn current_index(&self) -> Result<tantivy::Index> {
+        self.tantivy
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| Error::internal("index closed"))
+    }
+
+    fn current_reader(&self) -> Result<IndexReader> {
+        self.reader
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| Error::internal("reader closed"))
+    }
+
     fn collect_hits(
         &self,
         request: &SearchRequest,
         manifest: &Manifest,
     ) -> Result<(Vec<String>, Vec<Hit>, u64)> {
-        let index = self.tantivy.lock().unwrap();
-        let index = index
-            .as_ref()
-            .ok_or_else(|| Error::internal("index closed"))?;
-        let terms = tokenize::analyze(index, TOKENIZER_ID, &request.query);
+        let index = self.current_index()?;
+        let terms = tokenize::analyze(&index, TOKENIZER_ID, &request.query);
         if terms.is_empty() {
             return Ok((terms, Vec::new(), 0));
         }
-        let path_terms = tokenize::analyze(index, "path_v1", &request.query);
-        let query = build_query(&self.fields, &terms, &path_terms);
-        let reader = self.reader.lock().unwrap();
-        let reader = reader
-            .as_ref()
-            .ok_or_else(|| Error::internal("reader closed"))?;
-        let searcher = reader.searcher();
+        let path_terms = tokenize::analyze(&index, "path_v1", &request.query);
+        let by_id: HashMap<&str, (&String, &DocMeta)> = manifest
+            .docs
+            .iter()
+            .map(|(path, meta)| (meta.doc_id.as_str(), (path, meta)))
+            .collect();
+        // Type and path filters become a doc-id set inside the query, so the
+        // candidate cap applies to matching documents only.
+        let globs = compile_globs(&request.path_globs)?;
+        let filter = if request.types.is_empty() && globs.is_none() {
+            None
+        } else {
+            let allowed: Vec<Term> = manifest
+                .docs
+                .iter()
+                .filter(|(_, meta)| meta.chunks > 0)
+                .filter(|(_, meta)| {
+                    request.types.is_empty()
+                        || DocType::parse(&meta.doc_type)
+                            .is_some_and(|t| request.types.contains(&t))
+                })
+                .filter(|(path, _)| {
+                    globs
+                        .as_ref()
+                        .is_none_or(|g| g.is_match(Path::new(String::as_str(path))))
+                })
+                .map(|(_, meta)| Term::from_field_text(self.fields.doc_id, &meta.doc_id))
+                .collect();
+            if allowed.is_empty() {
+                return Ok((terms, Vec::new(), 0));
+            }
+            Some(allowed)
+        };
+        let query = build_query(&self.fields, &terms, &path_terms, filter);
+        let searcher = self.current_reader()?.searcher();
         let top = searcher
             .search(&query, &TopDocs::with_limit(HIT_CAP).order_by_score())
             .map_err(tv)?;
-        let globs = compile_globs(&request.path_globs)?;
-        let mut rows: Vec<Row> = Vec::new();
+
+        // Candidates are checked against the manifest with fast fields. Stored
+        // documents (chunk text, locators) are loaded only for the returned page.
+        let mut columns: HashMap<u32, FastColumns> = HashMap::new();
+        let mut rows: Vec<HitCandidate> = Vec::new();
         for (score, addr) in top {
-            let doc: TantivyDocument = searcher.doc(addr).map_err(tv)?;
-            let doc_id = text_of(&doc, self.fields.doc_id);
-            let path = text_of(&doc, self.fields.path);
-            let chunk_ord = u64_of(&doc, self.fields.chunk_ord);
-            let Some(meta) = manifest.docs.get(&path) else {
+            let cols = match columns.entry(addr.segment_ord) {
+                std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+                std::collections::hash_map::Entry::Vacant(slot) => slot.insert(FastColumns::open(
+                    searcher.segment_reader(addr.segment_ord),
+                )?),
+            };
+            let doc_id = str_at(&cols.doc_id, addr.doc_id);
+            let Some((path, meta)) = by_id.get(doc_id.as_str()) else {
                 continue;
             };
-            if meta.doc_id != doc_id || chunk_ord >= meta.chunks as u64 {
-                continue;
-            }
-            if !request.types.is_empty()
-                && DocType::parse(&text_of(&doc, self.fields.doc_type))
-                    .map(|t| !request.types.contains(&t))
-                    .unwrap_or(true)
+            let chunk_ord = cols.chunk_ord.first(addr.doc_id).unwrap_or(u64::MAX);
+            // The path-derived doc_id is the same across versions of a file,
+            // so the content hash pins the hit to the version in the manifest.
+            if chunk_ord >= meta.chunks as u64
+                || str_at(&cols.content_hash, addr.doc_id) != meta.content_hash
             {
                 continue;
             }
-            if let Some(globs) = &globs {
-                if !globs.is_match(Path::new(&path)) {
-                    continue;
-                }
-            }
-            rows.push(Row {
+            rows.push(HitCandidate {
                 score,
-                path,
-                doc_id,
-                doc_type: text_of(&doc, self.fields.doc_type),
-                title: text_of(&doc, self.fields.title),
-                chunk_text: text_of(&doc, self.fields.chunk_text),
-                locator_json: text_of(&doc, self.fields.locator),
+                addr,
+                path: String::as_str(path),
+                meta,
                 chunk_ord,
-                text_line_start: u64_of(&doc, self.fields.text_line_start) as u32,
-                text_line_end: u64_of(&doc, self.fields.text_line_end) as u32,
-                best_effort: u64_of(&doc, self.fields.best_effort) != 0,
             });
         }
-        let _ = (&reader, &index);
         rows.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
-                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.path.cmp(b.path))
                 .then_with(|| a.chunk_ord.cmp(&b.chunk_ord))
         });
-        let mut counts: HashMap<String, u32> = HashMap::new();
+        let mut counts: HashMap<&str, u32> = HashMap::new();
         for row in &rows {
-            *counts.entry(row.path.clone()).or_insert(0) += 1;
+            *counts.entry(row.path).or_insert(0) += 1;
         }
         if request.dedupe_docs {
             let mut seen = std::collections::HashSet::new();
-            rows.retain(|row| seen.insert(row.path.clone()));
+            rows.retain(|row| seen.insert(row.path));
         }
         let total = rows.len() as u64;
         let start = request.offset.min(rows.len());
         let end = start.saturating_add(request.limit).min(rows.len());
         let mut hits = Vec::new();
         for (i, row) in rows[start..end].iter().enumerate() {
-            let locator: Locator =
-                serde_json::from_str(&row.locator_json).unwrap_or(Locator::Text {
+            let doc: TantivyDocument = searcher.doc(row.addr).map_err(tv)?;
+            let chunk_text = text_of(&doc, self.fields.chunk_text);
+            let text_line_start = u64_of(&doc, self.fields.text_line_start) as u32;
+            let text_line_end = u64_of(&doc, self.fields.text_line_end) as u32;
+            let locator: Locator = serde_json::from_str(&text_of(&doc, self.fields.locator))
+                .unwrap_or(Locator::Text {
                     line_start: 1,
                     line_end: 1,
                 });
-            let lines: Vec<&str> = if row.chunk_text.is_empty() {
+            let lines: Vec<&str> = if chunk_text.is_empty() {
                 Vec::new()
             } else {
-                row.chunk_text.split('\n').collect()
+                chunk_text.split('\n').collect()
             };
             let term_hits = line_term_hits(&lines, &terms);
             let (ws, we) = crate::chunk::best_line_window(&lines, &term_hits, 5);
-            let window_start = row.text_line_start.saturating_add(ws as u32 - 1);
-            let window_end = row
-                .text_line_start
+            let window_start = text_line_start.saturating_add(ws as u32 - 1);
+            let window_end = text_line_start
                 .saturating_add(we as u32 - 1)
-                .min(row.text_line_end.max(row.text_line_start));
-            let locator = narrow_locator(&locator, row.text_line_start, window_start, window_end);
+                .min(text_line_end.max(text_line_start));
+            let line_map: Vec<crate::chunk::LineSpan> =
+                serde_json::from_str(&text_of(&doc, self.fields.line_map)).unwrap_or_default();
+            let locator = narrow_locator(&locator, &line_map, ws as u32, we as u32);
             let (snippet, highlights) =
-                snippet_and_highlights(&row.chunk_text, &terms, request.snippet);
-            let others = counts
-                .get(&row.path)
-                .copied()
-                .unwrap_or(1)
-                .saturating_sub(1);
+                snippet_and_highlights(&chunk_text, &terms, request.snippet);
+            let others = counts.get(row.path).copied().unwrap_or(1).saturating_sub(1);
             hits.push(Hit {
                 rank: (start + i + 1) as u32,
-                hit_id: format!(
-                    "h_{}:{}",
-                    &row.doc_id[..8.min(row.doc_id.len())],
-                    row.chunk_ord
-                ),
+                hit_id: hit_id(&row.meta.doc_id, row.chunk_ord),
                 score: row.score,
-                path: row.path.clone(),
-                doc_type: row.doc_type.clone(),
-                best_effort: row.best_effort,
-                title: row.title.clone(),
+                path: row.path.to_string(),
+                doc_type: row.meta.doc_type.clone(),
+                best_effort: u64_of(&doc, self.fields.best_effort) != 0,
+                title: text_of(&doc, self.fields.title),
                 locator,
                 text_lines: LineRange {
                     start: window_start,
@@ -804,12 +978,19 @@ impl Index {
 
     fn cat_hit(&self, manifest: &Manifest, hit_id: &str, context: u32) -> Result<CatResult> {
         let (prefix, ord) = parse_hit_id(hit_id)?;
-        let meta_path = manifest
+        let mut matches = manifest
             .docs
             .iter()
-            .find(|(_, meta)| meta.doc_id.starts_with(prefix) && ord < meta.chunks)
-            .map(|(path, _)| path.clone())
+            .filter(|(_, meta)| meta.doc_id.starts_with(prefix) && ord < meta.chunks)
+            .map(|(path, _)| path.clone());
+        let meta_path = matches
+            .next()
             .ok_or_else(|| Error::invalid(format!("unknown hit id {hit_id}")))?;
+        if matches.next().is_some() {
+            return Err(Error::invalid(format!(
+                "hit id {hit_id} matches more than one file; search again for a fresh id"
+            )));
+        }
         self.cat_path(manifest, &meta_path, None, context, Some(ord))
     }
 
@@ -843,71 +1024,61 @@ impl Index {
         Ok(CatResult {
             schema: CAT_SCHEMA.to_string(),
             path: path.to_string(),
-            hit_id: Some(format!(
-                "h_{}:{}",
-                &meta.doc_id[..8.min(meta.doc_id.len())],
-                chunk.ordinal
-            )),
+            hit_id: Some(hit_id(&meta.doc_id, chunk.ordinal as u64)),
             locator: chunk.locator,
             markdown,
         })
     }
 
+    /// Apply deletes and adds to tantivy. Returns how many leading entries of
+    /// `adds` reached a commit; the caller folds only those into the manifest.
+    /// Each file's old chunks are deleted in the same commit as its new ones.
+    ///
+    /// Segments are merged by tantivy's log merge policy in the background.
+    /// A full merge runs only after a full build (`full_merge`) or when more
+    /// than `MAX_SEGMENTS` segments have piled up, so an incremental refresh
+    /// costs what changed, not the size of the index.
     fn commit_changes(
         &self,
-        manifest: &mut Manifest,
-        deletes: &[String],
+        delete_ids: &[String],
         adds: &[Prepared],
         opts: &UpdateOptions,
-    ) -> Result<()> {
-        let index_guard = self.tantivy.lock().unwrap();
-        let index = index_guard
-            .as_ref()
-            .ok_or_else(|| Error::internal("index closed"))?;
+        full_merge: bool,
+    ) -> Result<usize> {
+        let index = self.current_index()?;
         let mut writer: IndexWriter<TantivyDocument> =
             index.writer_with_num_threads(1, 50_000_000).map_err(tv)?;
-        for path in deletes {
-            if let Some(meta) = manifest.docs.get(path) {
-                writer.delete_term(Term::from_field_text(self.fields.doc_id, &meta.doc_id));
-            }
+        for doc_id in delete_ids {
+            writer.delete_term(Term::from_field_text(self.fields.doc_id, doc_id));
         }
+        let mut committed = adds.len();
         let mut since_commit = 0usize;
-        for item in adds {
-            if !item.reason.is_success_index() || item.chunks == 0 {
-                continue;
-            }
-            if let Some(meta) = manifest.docs.get(&item.meta_path) {
-                writer.delete_term(Term::from_field_text(self.fields.doc_id, &meta.doc_id));
-            }
-            for (ordinal, chunk) in item.chunk_docs.iter().enumerate() {
-                writer.add_document(chunk.clone()).map_err(tv)?;
-                let _ = ordinal;
+        for (i, item) in adds.iter().enumerate() {
+            writer.delete_term(Term::from_field_text(self.fields.doc_id, &item.meta.doc_id));
+            if item.reason.is_success_index() {
+                for chunk in &item.chunk_docs {
+                    writer.add_document(chunk.clone()).map_err(tv)?;
+                }
             }
             since_commit += 1;
             if since_commit >= BATCH {
                 writer.commit().map_err(tv)?;
                 since_commit = 0;
                 if deadline_hit(opts) || opts.cancel.is_cancelled() {
+                    committed = i + 1;
                     break;
                 }
             }
         }
-        writer.commit().map_err(tv)?;
-        let ids = index.searchable_segment_ids().map_err(tv)?;
-        if ids.len() > 1 {
-            let merged = writer.merge(&ids).wait().map_err(tv)?;
-            let _ = merged;
-            writer.wait_merging_threads().map_err(tv)?;
-        } else {
-            drop(writer);
+        if since_commit > 0 || committed == adds.len() {
+            writer.commit().map_err(tv)?;
         }
-        drop(index_guard);
-        // Manifest is written by the caller after this returns, once it has
-        // folded the new docs in. Write a snapshot of the previous manifest
-        // only after the tantivy commit so a crash cannot publish uncommitted
-        // chunks as cat-able. The caller stores the updated manifest next.
-        let _ = manifest;
-        Ok(())
+        let ids = index.searchable_segment_ids().map_err(tv)?;
+        if ids.len() > 1 && (full_merge || ids.len() > MAX_SEGMENTS) {
+            writer.merge(&ids).wait().map_err(tv)?;
+        }
+        writer.wait_merging_threads().map_err(tv)?;
+        Ok(committed)
     }
 
     fn rebuild_storage(&self, opts: &UpdateOptions) -> Result<()> {
@@ -923,6 +1094,7 @@ impl Index {
         let reader = index.reader().map_err(tv)?;
         *self.tantivy.lock().unwrap() = Some(index);
         *self.reader.lock().unwrap() = Some(reader);
+        self.needs_rebuild.store(false, Ordering::SeqCst);
         store::store_manifest(&self.index_dir, &Manifest::default())?;
         store::write_version(&self.index_dir, opts)?;
         store::write_root_json(&self.index_dir, &self.root)?;
@@ -937,18 +1109,48 @@ impl Index {
     }
 }
 
-struct Row {
+/// A search candidate that passed the manifest check.
+struct HitCandidate<'m> {
     score: f32,
-    path: String,
-    doc_id: String,
-    doc_type: String,
-    title: String,
-    chunk_text: String,
-    locator_json: String,
+    addr: tantivy::DocAddress,
+    path: &'m str,
+    meta: &'m DocMeta,
     chunk_ord: u64,
-    text_line_start: u32,
-    text_line_end: u32,
-    best_effort: bool,
+}
+
+/// Fast-field columns of one segment.
+struct FastColumns {
+    doc_id: tantivy::columnar::StrColumn,
+    content_hash: tantivy::columnar::StrColumn,
+    chunk_ord: tantivy::columnar::Column<u64>,
+}
+
+impl FastColumns {
+    fn open(segment: &tantivy::SegmentReader) -> Result<Self> {
+        let fast = segment.fast_fields();
+        let missing = |name: &str| Error::IncompatibleIndex {
+            reason: format!("fast field {name} is missing"),
+        };
+        Ok(Self {
+            doc_id: fast
+                .str("doc_id")
+                .map_err(tv)?
+                .ok_or_else(|| missing("doc_id"))?,
+            content_hash: fast
+                .str("content_hash")
+                .map_err(tv)?
+                .ok_or_else(|| missing("content_hash"))?,
+            chunk_ord: fast.u64("chunk_ord").map_err(tv)?,
+        })
+    }
+}
+
+fn str_at(column: &tantivy::columnar::StrColumn, doc: tantivy::DocId) -> String {
+    let mut out = String::new();
+    if let Some(ord) = column.term_ords(doc).next() {
+        let _ = column.ord_to_str(ord, &mut out);
+    }
+    out
 }
 
 struct Prepared {
@@ -964,22 +1166,31 @@ struct FileFail {
     reason: ReasonCode,
     detail: Option<String>,
     doc_type: Option<String>,
+    /// Set when the file was hashed before it failed, so it is not hashed again.
+    content_hash: Option<String>,
 }
 
 fn prepare_file(
     cand: &Candidate,
     opts: &UpdateOptions,
     old_by_hash: &HashMap<String, String>,
+    old_paths: &std::collections::HashSet<&str>,
     index_dir: &Path,
 ) -> std::result::Result<Prepared, FileFail> {
     let doc_id = content_id(&cand.rel_path);
     let hash = match hash_candidate(cand) {
         Ok(h) => h,
         Err(err) => {
+            let reason = if err.kind() == std::io::ErrorKind::PermissionDenied {
+                ReasonCode::PermissionDenied
+            } else {
+                ReasonCode::IoError
+            };
             return Err(FileFail {
-                reason: ReasonCode::IoError,
+                reason,
                 detail: Some(err.to_string()),
                 doc_type: None,
+                content_hash: None,
             });
         }
     };
@@ -991,6 +1202,7 @@ fn prepare_file(
                     reason: ReasonCode::Unsupported,
                     detail: Some("filtered".into()),
                     doc_type: Some(kind.as_str().to_string()),
+                    content_hash: Some(hash.clone()),
                 });
             }
         }
@@ -1011,7 +1223,7 @@ fn prepare_file(
     }
     if let Ok(document) = store::load_document(index_dir, &hash) {
         // Same bytes as a blob we already parsed. Reuse it.
-        if old_by_hash.values().any(|p| p == &cand.rel_path) || old_by_hash.contains_key(&hash) {
+        if old_paths.contains(cand.rel_path.as_str()) || old_by_hash.contains_key(&hash) {
             return Ok(finish_prepared(
                 cand,
                 doc_id,
@@ -1035,6 +1247,7 @@ fn prepare_file(
             reason,
             detail: extraction.detail,
             doc_type: Some(extraction.document.doc_type.as_str().to_string()),
+            content_hash: Some(hash),
         });
     }
     if opts.store_text {
@@ -1067,10 +1280,13 @@ fn finish_prepared(
         doc.add_text(fields.title, &chunk.title);
         doc.add_text(fields.path, &cand.rel_path);
         doc.add_text(fields.doc_id, &doc_id);
+        doc.add_text(fields.content_hash, &hash);
         doc.add_text(fields.doc_type, document.doc_type.as_str());
         doc.add_text(fields.chunk_text, &chunk.text);
         let locator = serde_json::to_string(&chunk.locator).unwrap_or_else(|_| "{}".into());
         doc.add_text(fields.locator, &locator);
+        let line_map = serde_json::to_string(&chunk.line_map).unwrap_or_else(|_| "[]".into());
+        doc.add_text(fields.line_map, &line_map);
         doc.add_u64(fields.chunk_ord, chunk.ordinal as u64);
         doc.add_u64(fields.text_line_start, chunk.text_line_start as u64);
         doc.add_u64(fields.text_line_end, chunk.text_line_end as u64);
@@ -1186,12 +1402,14 @@ fn build_schema() -> Schema {
     builder.add_text_field("body", indexed);
     builder.add_text_field("title", stored_text.clone());
     builder.add_text_field("path", path_opts);
-    builder.add_text_field("doc_id", STRING | STORED);
+    builder.add_text_field("doc_id", STRING | STORED | FAST);
+    builder.add_text_field("content_hash", STRING | STORED | FAST);
     builder.add_text_field("doc_type", STRING | STORED);
     builder.add_text_field("chunk_text", STORED);
     builder.add_text_field("locator", STORED);
+    builder.add_text_field("line_map", STORED);
     let number = NumericOptions::default().set_stored().set_indexed();
-    builder.add_u64_field("chunk_ord", number.clone());
+    builder.add_u64_field("chunk_ord", number.clone().set_fast());
     builder.add_u64_field("text_line_start", number.clone());
     builder.add_u64_field("text_line_end", number.clone());
     builder.add_u64_field("block_start", number.clone());
@@ -1202,26 +1420,35 @@ fn build_schema() -> Schema {
 }
 
 fn fields_of(schema: Schema) -> Fields {
-    Fields {
-        body: schema.get_field("body").expect("body"),
-        title: schema.get_field("title").expect("title"),
-        path: schema.get_field("path").expect("path"),
-        doc_id: schema.get_field("doc_id").expect("doc_id"),
-        doc_type: schema.get_field("doc_type").expect("doc_type"),
-        chunk_text: schema.get_field("chunk_text").expect("chunk_text"),
-        locator: schema.get_field("locator").expect("locator"),
-        chunk_ord: schema.get_field("chunk_ord").expect("chunk_ord"),
-        text_line_start: schema
-            .get_field("text_line_start")
-            .expect("text_line_start"),
-        text_line_end: schema.get_field("text_line_end").expect("text_line_end"),
-        block_start: schema.get_field("block_start").expect("block_start"),
-        block_end: schema.get_field("block_end").expect("block_end"),
-        best_effort: schema.get_field("best_effort").expect("best_effort"),
-    }
+    fields_of_checked(&schema).expect("schema built by this crate has every field")
 }
 
-fn build_query(fields: &Fields, terms: &[String], path_terms: &[String]) -> BooleanQuery {
+fn fields_of_checked(schema: &Schema) -> Option<Fields> {
+    Some(Fields {
+        body: schema.get_field("body").ok()?,
+        title: schema.get_field("title").ok()?,
+        path: schema.get_field("path").ok()?,
+        doc_id: schema.get_field("doc_id").ok()?,
+        doc_type: schema.get_field("doc_type").ok()?,
+        chunk_text: schema.get_field("chunk_text").ok()?,
+        locator: schema.get_field("locator").ok()?,
+        chunk_ord: schema.get_field("chunk_ord").ok()?,
+        text_line_start: schema.get_field("text_line_start").ok()?,
+        text_line_end: schema.get_field("text_line_end").ok()?,
+        block_start: schema.get_field("block_start").ok()?,
+        block_end: schema.get_field("block_end").ok()?,
+        best_effort: schema.get_field("best_effort").ok()?,
+        content_hash: schema.get_field("content_hash").ok()?,
+        line_map: schema.get_field("line_map").ok()?,
+    })
+}
+
+fn build_query(
+    fields: &Fields,
+    terms: &[String],
+    path_terms: &[String],
+    allowed_docs: Option<Vec<Term>>,
+) -> BooleanQuery {
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     for term in terms {
         let body = TermQuery::new(
@@ -1251,7 +1478,16 @@ fn build_query(fields: &Fields, terms: &[String], path_terms: &[String]) -> Bool
             Box::new(BoostQuery::new(Box::new(path), 0.5)),
         ));
     }
-    BooleanQuery::new(clauses)
+    let scoring = BooleanQuery::new(clauses);
+    let Some(allowed) = allowed_docs else {
+        return scoring;
+    };
+    // The filter contributes no score, so BM25 values match an unfiltered search.
+    let filter = ConstScoreQuery::new(Box::new(TermSetQuery::new(allowed)), 0.0);
+    BooleanQuery::new(vec![
+        (Occur::Must, Box::new(scoring) as Box<dyn Query>),
+        (Occur::Must, Box::new(filter)),
+    ])
 }
 
 fn text_of(doc: &TantivyDocument, field: tantivy::schema::Field) -> String {
@@ -1445,8 +1681,53 @@ fn prepare_empty(index_dir: &Path, root: &Path, opts: &UpdateOptions) -> Result<
     drop(index);
     store::store_manifest(index_dir, &Manifest::default())?;
     store::write_version(index_dir, opts)?;
+    store::write_options(index_dir, opts)?;
     store::write_root_json(index_dir, root)?;
     store::write_config_mirror(index_dir, opts)?;
+    Ok(())
+}
+
+/// Hit ids carry 16 hex characters (64 bits) of the doc id.
+fn hit_id(doc_id: &str, ordinal: u64) -> String {
+    format!("h_{}:{ordinal}", &doc_id[..16.min(doc_id.len())])
+}
+
+/// Create or adopt the index directory without damaging a directory the user
+/// pointed `--index-dir` at. Only an empty or new directory, or an existing
+/// KnowWise index, is accepted; it is then restricted to `0700` and given a
+/// `.gitignore` of `*` if it has none.
+fn prepare_index_dir(root: &Path, index_dir: &Path) -> Result<()> {
+    if index_dir.exists() {
+        let canon = std::fs::canonicalize(index_dir)?;
+        if root.starts_with(&canon) {
+            return Err(Error::invalid(format!(
+                "index directory {} is the indexed folder or one of its parents",
+                index_dir.display()
+            )));
+        }
+        let is_index = index_dir.join(store::VERSION_NAME).is_file();
+        let empty = std::fs::read_dir(index_dir)?.next().is_none();
+        if !is_index && !empty {
+            return Err(Error::invalid(format!(
+                "{} exists and is not a KnowWise index; use a new or empty directory",
+                index_dir.display()
+            )));
+        }
+    }
+    std::fs::create_dir_all(index_dir)?;
+    discover::restrict_dir(index_dir);
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(index_dir.join(".gitignore"))
+    {
+        Ok(mut file) => {
+            use std::io::Write;
+            file.write_all(b"*\n")?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err.into()),
+    }
     Ok(())
 }
 
@@ -1575,19 +1856,14 @@ impl DirLock {
         loop {
             match file.try_lock() {
                 Ok(()) => return Ok(Self { file }),
-                Err(err) => {
-                    let blocked = format!("{err:?}").to_lowercase().contains("wouldblock")
-                        || format!("{err}").to_lowercase().contains("would block")
-                        || format!("{err:?}").contains("WouldBlock");
-                    if !blocked {
-                        return Err(Error::Io(std::io::Error::other(err.to_string())));
-                    }
+                Err(std::fs::TryLockError::WouldBlock) => {
                     if start.elapsed() >= timeout {
                         let _ = failure;
                         return Err(Error::Locked);
                     }
                     std::thread::sleep(Duration::from_millis(30));
                 }
+                Err(std::fs::TryLockError::Error(err)) => return Err(Error::Io(err)),
             }
         }
     }

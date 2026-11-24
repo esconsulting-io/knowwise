@@ -1,6 +1,5 @@
 //! Tree walk: gitignore semantics, default ignores, secret files, package directories.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -23,7 +22,49 @@ pub struct Candidate {
 
 pub struct WalkOutput {
     pub files: Vec<Candidate>,
-    pub errors: Vec<(String, String)>,
+    pub errors: Vec<WalkError>,
+}
+
+/// A path the walk could not visit, with a typed reason.
+#[derive(Debug, Clone)]
+pub struct WalkError {
+    pub path: String,
+    pub reason: crate::ReasonCode,
+    pub detail: String,
+}
+
+impl WalkError {
+    fn new(path: String, reason: crate::ReasonCode, detail: impl Into<String>) -> Self {
+        Self {
+            path,
+            reason,
+            detail: detail.into(),
+        }
+    }
+
+    fn from_io(path: String, err: &std::io::Error) -> Self {
+        let reason = if err.kind() == std::io::ErrorKind::PermissionDenied {
+            crate::ReasonCode::PermissionDenied
+        } else {
+            crate::ReasonCode::IoError
+        };
+        Self::new(path, reason, err.to_string())
+    }
+}
+
+/// Classify an error from the `ignore` walker by its variant, not its text.
+fn classify(err: &ignore::Error) -> (crate::ReasonCode, Option<&Path>) {
+    match err {
+        ignore::Error::Loop { child, .. } => (crate::ReasonCode::SymlinkLoop, Some(child)),
+        ignore::Error::WithPath { path, err } => (classify(err).0, Some(path)),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+            classify(err)
+        }
+        ignore::Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => {
+            (crate::ReasonCode::PermissionDenied, None)
+        }
+        _ => (crate::ReasonCode::IoError, None),
+    }
 }
 
 pub fn walk(root: &Path, index_dir: Option<&Path>, opts: &UpdateOptions) -> WalkOutput {
@@ -49,21 +90,25 @@ pub fn walk(root: &Path, index_dir: Option<&Path>, opts: &UpdateOptions) -> Walk
         builder.add_custom_ignore_filename(".gitignore");
     }
 
-    let default_ignore_path = std::env::temp_dir().join(format!(
-        "knowwise-default-ignore-{}-{}.txt",
-        std::process::id(),
-        root.to_string_lossy().len()
-    ));
-    if !opts.no_default_ignores {
-        let _ = std::fs::write(&default_ignore_path, default_ignore_text());
-        builder.add_ignore(&default_ignore_path);
-    }
+    // Built-in directory and junk ignores are matched in memory. They used to
+    // be written to a temp file, which followed symlinks in a shared /tmp and
+    // silently dropped the defaults when that write failed.
+    let default_ignore = if opts.no_default_ignores {
+        Gitignore::empty()
+    } else {
+        default_matcher(&root)
+    };
 
     let index_dir_canon = index_dir.and_then(|p| std::fs::canonicalize(p).ok());
     let root_canon = std::fs::canonicalize(&root).unwrap_or(root.clone());
     let root_for_filter = root.clone();
+    let root_canon_for_filter = root_canon.clone();
     let index_for_filter = index_dir_canon.clone();
     let index_hint = index_dir.map(|p| p.to_path_buf());
+    let whitelist_for_filter = knowwise_ignore.clone();
+    let prune_outside = opts.follow_symlinks && !opts.allow_outside_root;
+    let pruned: std::sync::Arc<std::sync::Mutex<Vec<WalkError>>> = Default::default();
+    let pruned_for_filter = std::sync::Arc::clone(&pruned);
     builder.filter_entry(move |entry| {
         let path = entry.path();
         if inside_index(
@@ -74,23 +119,48 @@ pub fn walk(root: &Path, index_dir: Option<&Path>, opts: &UpdateOptions) -> Walk
         ) {
             return false;
         }
+        let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+        if matches!(
+            match_rel(&default_ignore, &root_for_filter, path, is_dir),
+            ignore::Match::Ignore(_)
+        ) && !matches!(
+            match_rel(&whitelist_for_filter, &root_for_filter, path, is_dir),
+            ignore::Match::Whitelist(_)
+        ) {
+            return false;
+        }
+        // A followed symlink to a directory outside the root is pruned here,
+        // so the walk never descends into it (a link to `/` would otherwise
+        // walk the whole filesystem).
+        if prune_outside && is_dir && entry.path_is_symlink() {
+            if let Ok(canon) = std::fs::canonicalize(path) {
+                if !canon.starts_with(&root_canon_for_filter) {
+                    if let Ok(mut list) = pruned_for_filter.lock() {
+                        list.push(WalkError::new(
+                            rel_of(&root_for_filter, path),
+                            crate::ReasonCode::OutsideRoot,
+                            format!("links to {}", canon.display()),
+                        ));
+                    }
+                    return false;
+                }
+            }
+        }
         !ancestor_package(&root_for_filter, path)
     });
 
     let mut files = Vec::new();
     let mut errors = Vec::new();
-    let mut seen_dirs = HashSet::<(u64, u64)>::new();
 
     for result in builder.build() {
         let entry = match result {
             Ok(entry) => entry,
             Err(err) => {
-                let path = match &err {
-                    ignore::Error::WithPath { path, .. } => rel_of(&root, path),
-                    ignore::Error::Loop { child, .. } => rel_of(&root, child),
-                    _ => root.display().to_string(),
-                };
-                errors.push((path, err.to_string()));
+                let (reason, at) = classify(&err);
+                let path = at
+                    .map(|p| rel_of(&root, p))
+                    .unwrap_or_else(|| root.display().to_string());
+                errors.push(WalkError::new(path, reason, err.to_string()));
                 continue;
             }
         };
@@ -99,10 +169,10 @@ pub fn walk(root: &Path, index_dir: Option<&Path>, opts: &UpdateOptions) -> Walk
             continue;
         }
         let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+        // Directory cycles under --follow-symlinks are reported by the walker
+        // itself as `ignore::Error::Loop`. A directory reached twice through
+        // two links that do not form a cycle is not a loop.
         if is_dir && !is_package_dir(path) {
-            if opts.follow_symlinks && !remember_dir(path, &mut seen_dirs) {
-                errors.push((rel_of(&root, path), "symlink_loop".into()));
-            }
             continue;
         }
         if entry.file_type().is_some_and(|t| t.is_symlink()) && !opts.follow_symlinks {
@@ -111,7 +181,11 @@ pub fn walk(root: &Path, index_dir: Option<&Path>, opts: &UpdateOptions) -> Walk
         if opts.follow_symlinks && !opts.allow_outside_root {
             if let Ok(canon) = std::fs::canonicalize(path) {
                 if !canon.starts_with(&root_canon) {
-                    errors.push((rel_of(&root, path), "outside_root".into()));
+                    errors.push(WalkError::new(
+                        rel_of(&root, path),
+                        crate::ReasonCode::OutsideRoot,
+                        format!("links to {}", canon.display()),
+                    ));
                     continue;
                 }
             }
@@ -126,17 +200,20 @@ pub fn walk(root: &Path, index_dir: Option<&Path>, opts: &UpdateOptions) -> Walk
         let meta = match std::fs::metadata(path) {
             Ok(m) => m,
             Err(err) => {
-                errors.push((rel, err.to_string()));
+                errors.push(WalkError::from_io(rel, &err));
                 continue;
             }
         };
         let whitelisted = matches!(
-            knowwise_ignore.matched(path, is_dir),
+            match_rel(&knowwise_ignore, &root, path, is_dir),
             ignore::Match::Whitelist(_)
         );
         let secret_hit = !opts.no_default_ignores
             && !whitelisted
-            && matches!(secret.matched(path, false), ignore::Match::Ignore(_));
+            && matches!(
+                match_rel(&secret, &root, path, false),
+                ignore::Match::Ignore(_)
+            );
         let keynote_exception = secret_hit && is_keynote_name(path);
         if secret_hit && !keynote_exception {
             files.push(Candidate {
@@ -173,7 +250,9 @@ pub fn walk(root: &Path, index_dir: Option<&Path>, opts: &UpdateOptions) -> Walk
         });
     }
 
-    let _ = std::fs::remove_file(&default_ignore_path);
+    if let Ok(mut list) = pruned.lock() {
+        errors.append(&mut list);
+    }
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     files.dedup_by(|a, b| a.rel_path == b.rel_path);
     WalkOutput { files, errors }
@@ -250,19 +329,6 @@ fn inside_index(
     false
 }
 
-fn remember_dir(path: &Path, seen: &mut HashSet<(u64, u64)>) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(meta) = std::fs::metadata(path) {
-            let key = (meta.dev(), meta.ino());
-            return seen.insert(key);
-        }
-    }
-    let _ = (path, seen);
-    true
-}
-
 fn dir_size(path: &Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
@@ -282,8 +348,32 @@ fn dir_size(path: &Path) -> u64 {
     total
 }
 
+/// Match `path` (absolute, under `root`) against `ig`, checking each parent
+/// directory too, so a pattern like `.env` also covers `.env/secrets.txt`.
+fn match_rel<'a>(
+    ig: &'a Gitignore,
+    root: &Path,
+    path: &Path,
+    is_dir: bool,
+) -> ignore::Match<&'a ignore::gitignore::Glob> {
+    match path.strip_prefix(root) {
+        Ok(rel) if !rel.as_os_str().is_empty() => ig.matched_path_or_any_parents(rel, is_dir),
+        _ => ignore::Match::None,
+    }
+}
+
+fn default_matcher(root: &Path) -> Gitignore {
+    let mut b = GitignoreBuilder::new(root);
+    for line in default_ignore_text().lines() {
+        let _ = b.add_line(None, line);
+    }
+    b.build().unwrap_or_else(|_| Gitignore::empty())
+}
+
+/// Secret names are matched case-insensitively (`SERVER.KEY`, `cert.PEM`).
 fn secret_matcher(root: &Path) -> Gitignore {
     let mut b = GitignoreBuilder::new(root);
+    b.case_insensitive(true).ok();
     for pat in SECRET_PATTERNS {
         let _ = b.add_line(None, pat);
     }
@@ -366,4 +456,74 @@ pub fn restrict_dir(path: &Path) {
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
     }
     let _ = path;
+}
+
+/// Resolve a path an untrusted caller (the MCP `extract` tool) asked for and
+/// refuse anything the indexer itself would not read: paths outside the root
+/// (including through symlinks), the index directory, non-regular files,
+/// files over `max_file_size`, secret names, and default-ignored directories.
+/// Relative paths resolve against the root, so a hit's `path` works as is.
+pub(crate) fn confine_path(
+    root: &Path,
+    index_dir: &Path,
+    requested: &str,
+    opts: &UpdateOptions,
+) -> crate::Result<PathBuf> {
+    let refuse = |why: &str| crate::Error::invalid(format!("cannot extract {requested}: {why}"));
+    let root_canon = normalize_root(root);
+    let requested_path = Path::new(requested);
+    let joined = if requested_path.is_absolute() {
+        requested_path.to_path_buf()
+    } else {
+        root_canon.join(requested_path)
+    };
+    let canon = std::fs::canonicalize(&joined).map_err(|_| refuse("no such file"))?;
+    if !canon.starts_with(&root_canon) {
+        return Err(refuse("the path is outside the indexed root"));
+    }
+    let index_canon = std::fs::canonicalize(index_dir).unwrap_or_else(|_| index_dir.into());
+    if canon.starts_with(&index_canon)
+        || rel_of(&root_canon, &canon)
+            .split('/')
+            .any(|c| c == ".knowwise")
+    {
+        return Err(refuse("the path is inside the index directory"));
+    }
+    let meta = std::fs::metadata(&canon).map_err(|_| refuse("no such file"))?;
+    let package = is_package_dir(&canon);
+    if !meta.is_file() && !package {
+        return Err(refuse("not a regular file"));
+    }
+    let size = if package {
+        dir_size(&canon)
+    } else {
+        meta.len()
+    };
+    if size > opts.max_file_size {
+        return Err(refuse("the file is larger than max_file_size"));
+    }
+    if !opts.no_default_ignores {
+        let whitelist = load_knowwiseignore(&root_canon);
+        let whitelisted = matches!(
+            match_rel(&whitelist, &root_canon, &canon, package),
+            ignore::Match::Whitelist(_)
+        );
+        if !whitelisted {
+            let secret = secret_matcher(&root_canon);
+            if matches!(
+                match_rel(&secret, &root_canon, &canon, false),
+                ignore::Match::Ignore(_)
+            ) && !is_keynote_name(&canon)
+            {
+                return Err(refuse("the name matches a secret-file pattern"));
+            }
+            if matches!(
+                match_rel(&default_matcher(&root_canon), &root_canon, &canon, package),
+                ignore::Match::Ignore(_)
+            ) {
+                return Err(refuse("the path is in a default-ignored directory"));
+            }
+        }
+    }
+    Ok(canon)
 }

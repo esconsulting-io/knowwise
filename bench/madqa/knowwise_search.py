@@ -15,12 +15,15 @@ def find_binary() -> str:
     if override:
         return override
     here = Path(__file__).resolve()
-    for candidate in (
-        here.parents[2] / "target" / "debug" / "knowwise",
+    # The most recently built of the release and debug binaries, so a stale
+    # debug build does not shadow a fresh release build or the other way round.
+    candidates = [
         here.parents[2] / "target" / "release" / "knowwise",
-    ):
-        if candidate.is_file():
-            return str(candidate)
+        here.parents[2] / "target" / "debug" / "knowwise",
+    ]
+    built = [c for c in candidates if c.is_file()]
+    if built:
+        return str(max(built, key=lambda c: c.stat().st_mtime))
     found = shutil.which("knowwise")
     if found:
         return found
@@ -40,6 +43,8 @@ def search(root: Path, query: str, limit: int = 5) -> dict:
             "--no-refresh",
             "--limit",
             str(limit),
+            # A query word that starts with "-" must not be read as a flag.
+            "--",
             query,
         ],
         check=False,
@@ -59,7 +64,8 @@ def page_of(hit: dict) -> int | None:
 
 
 def as_whoosh(root: Path, query: str, top_k: int) -> list[dict]:
-    """Variant B shape: `{file, page_number, total_pages}`."""
+    """Variant B shape: `{file, page_number, total_pages}`. KnowWise does not
+    report a page count, so `total_pages` is null rather than invented."""
     body = search(root, query, top_k)
     rows = []
     for hit in body.get("hits", [])[:top_k]:
@@ -68,7 +74,7 @@ def as_whoosh(root: Path, query: str, top_k: int) -> list[dict]:
             {
                 "file": hit["path"],
                 "page_number": page,
-                "total_pages": page,
+                "total_pages": None,
             }
         )
     return rows

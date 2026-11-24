@@ -9,6 +9,7 @@ KnowWise walks a folder, extracts text with a position for each block, and store
   VERSION
   root.json
   config.toml
+  options.json
   manifest.bin
   last-run.json
   lock
@@ -17,9 +18,9 @@ KnowWise walks a folder, extracts text with a position for each block, and store
   text/ab/<blake3>.lz4
 ```
 
-`--index-dir` moves the directory. `root.json` stores the absolute root. Search walks parents until it finds `.knowwise`, the same way git finds `.git`.
+`--index-dir` moves the directory. It must be new, empty, or an existing KnowWise index, and it may not be the indexed folder or one of its parents; anything else is refused with exit 2 rather than chmodded or given a `.gitignore`. `root.json` stores the absolute root. Search walks parents until it finds `.knowwise`, the same way git finds `.git`. A discovered `.knowwise` always indexes the folder that contains it: `root.json` is only trusted with an explicit `--index-dir`, so a cloned tree cannot point an index at another directory.
 
-`VERSION` is the source of truth for the fingerprint (tokenizer, schema, chunk sizes, include flags, max file size, memory limit, type filter). `config.toml` is a human-readable copy. Editing it does not change behavior. A fingerprint mismatch rebuilds the index unless `--no-auto-rebuild` is set. A newer major format is refused with exit 4 and is never rebuilt.
+`VERSION` is the source of truth for the fingerprint (tokenizer, schema, chunk sizes, include flags, max file size, memory limit, type filter). `config.toml` is a human-readable copy. Editing it does not change behavior. `options.json` records the options of the last update (the fingerprinted settings plus the walk flags `--hidden`, `--no-ignore`, `--no-default-ignores`, `--follow-symlinks`, `--allow-outside-root`, and the per-file timeout). Search-time refresh, freshness checks, and the MCP `index` tool reuse it, so they never rebuild or re-walk an index with defaults `up` did not use. `up` itself uses exactly the flags it is given. A fingerprint mismatch rebuilds the index unless `--no-auto-rebuild` is set. An older format or tokenizer is rebuilt by the next update; until then search and `cat` report exit 4. A newer format is refused with exit 4 and is never rebuilt.
 
 The index directory is mode `0700` on Unix. It contains a `.gitignore` of `*`. A world-readable directory and a network filesystem (Linux `/proc/mounts`: nfs, cifs, smb, sshfs, rclone, 9p) produce a warning. Writes stay inside the index directory.
 
@@ -27,23 +28,23 @@ The index directory is mode `0700` on Unix. It contains a `.gitignore` of `*`. A
 
 `en-v1`: Unicode word boundaries, lowercase, ASCII fold, English Snowball stem. Stopwords are kept. BM25 uses k1 = 1.2 and b = 0.75. Field boosts are title ×2, body ×1, path ×0.5. The path field uses `path_v1` (no stemmer). The body is indexed with positions. Queries are the same analyzer. There is no `QueryParser`. A query of only punctuation matches nothing.
 
-Hits are ordered by score descending, then path, then chunk ordinal. At most 10,000 candidates are collected.
+Hits are ordered by score descending, then path, then chunk ordinal. At most 10,000 candidates are collected. `--type` and `--path` filters are a constant-score doc-id set inside the query, so the cap counts only matching documents and filtering does not change scores. Candidates are checked against the manifest with fast fields (`doc_id`, `content_hash`, `chunk_ord`); stored chunk text is read only for the page that is returned. Search and update work on cloned index handles, so a long commit does not block a search in the same process (the MCP server).
 
 ## Chunks
 
-A block is one chunk when it is between 32 and 512 tokens. Smaller blocks in the same container are merged up to 512. Larger blocks are split on lines, then words. A container is a page, a slide, a part, or a heading, so a chunk does not cross a page or a heading. After retrieval the locator is narrowed to a window of about five lines. Snippets default to 240 characters centered on the match. `--snippet-lines` and `--full-chunk` are alternatives. Highlights are `[start, end)` Unicode scalar offsets into the snippet. The ellipsis is U+2026.
+Blocks in the same container are packed greedily into chunks of up to 512 tokens. A block larger than 512 tokens is split on lines, then words. A container is a page, a slide, a part, or a heading, so a chunk does not cross a page or a heading. Each chunk stores a line map: for every block in it, the chunk lines it occupies and its source locator. After retrieval the locator is narrowed to a window of about five lines through that map, so skipped blank lines and empty paragraphs do not shift it. A DOCX or PPTX paragraph is not split by the narrowing. Snippets default to 240 characters centered on the densest run of matches, and do not start or end inside a word. A snippet word matches when the en-v1 analyzer turns it into a query term (equality, not prefix), the same rule search uses. `--snippet-lines` and `--full-chunk` are alternatives. Highlights are `[start, end)` Unicode scalar offsets into the snippet. The ellipsis is U+2026.
 
-`doc_id` is the BLAKE3 of the relative path. `hit_id` is `h_<8 hex>:<chunk ordinal>`. `content_hash` is the BLAKE3 of the file bytes.
+`doc_id` is the BLAKE3 of the relative path. `hit_id` is `h_<16 hex>:<chunk ordinal>`. A prefix that matches more than one file is refused. `content_hash` is the BLAKE3 of the file bytes.
 
 ## Incremental updates
 
-Unchanged size and mtime skip the file. A same-size mtime change is checked with the content hash; a matching hash updates the stored mtime and does not re-extract. Packages are always rehashed. The same hash updates metadata only. A new hash re-extracts, deletes the old `doc_id`, and adds the new chunks. A rename that keeps the bytes reuses the stored blob. Deleted paths are removed. The manifest is written after the tantivy commit, via a temp file, fsync, and rename. Commits are batched. Search only returns hits whose `doc_id` is in the manifest, so a crash between commit and manifest cannot return a hit that `cat` cannot load. Orphan blobs are not collected in 0.2.
+Unchanged size and mtime skip the file. A same-size mtime change is checked with the content hash; a matching hash updates the stored mtime and does not re-extract. Packages are always rehashed. The same hash updates metadata only. A new hash re-extracts, deletes the old `doc_id`, and adds the new chunks. A rename that keeps the bytes reuses the stored blob. Deleted paths are removed. A file that used to index and now fails loses its old chunks. The manifest is written after the tantivy commit, via a unique temp file, fsync, rename, and a directory fsync. Commits are batched. Segments merge in the background by tantivy's log merge policy; a full merge runs only after a first build or rebuild, or when more than 8 segments exist, so an incremental refresh costs what changed. A failed file is hashed once. A file's old chunks are deleted in the same commit as its new ones. When the deadline or cancellation stops an update, files not yet extracted or committed keep their old manifest entry, so the next refresh sees them as stale. Each chunk stores the file's content hash, and search only returns hits whose `doc_id` and content hash match the manifest, so a crash between commit and manifest cannot return a hit that `cat` cannot load. Stored text blobs are lz4-compressed JSON. Orphan blobs are not collected yet.
 
 `up` takes an exclusive lock and waits `--lock-timeout` (default 30s), then exits 5. Search does not lock for a read. A refresh that cannot lock reports `skipped_locked` and searches the snapshot it already has. A directory that is not writable reports `skipped_readonly`.
 
 ## Refresh
 
-`search` checks freshness and, if the tree changed, updates for at most `--refresh-timeout` (default 10s). That cap is per search, not a timer. On timeout the newest committed snapshot is searched and the response says `refresh.status = partial`, `stale = true`. `--no-refresh` and `KNOWWISE_NO_REFRESH=1` set `status = disabled` and `stale = null`. A timeout of 0 checks and does not update. A missing index is exit 3:
+`search` checks freshness and, if the tree changed, updates for at most `--refresh-timeout` (default 10s). That cap is per search, not a timer. Files are not started after the deadline. A file already being extracted finishes, up to its own per-file timeout. A freshness check that only finds revised mtimes records them under a non-blocking writer lock, and skips that when the lock is held. On timeout the newest committed snapshot is searched and the response says `refresh.status = partial`, `stale = true`. `--no-refresh` and `KNOWWISE_NO_REFRESH=1` set `status = disabled` and `stale = null`. A timeout of 0 checks and does not update. A missing index is exit 3:
 
 ```text
 no KnowWise index found for <root> (looked for .knowwise/ in this directory and its parents, or --index-dir). Run: knowwise up [PATH]
@@ -53,7 +54,7 @@ When stdout is JSON the same failure is `knowwise.error/v1` with `"error": "no_i
 
 ## What gets indexed
 
-Text, Markdown, CSV, and TSV are read as text. HTML is visible text plus a GitHub-flavored table on extract. DOCX paragraphs are numbered in body order. A `page_hint` is set only when a rendered or explicit page break was seen, and it is marked approximate. PPTX follows `presentation.xml` order. Shapes are sorted title placeholder first, then position. Speaker notes, headers, footers, and footnotes are indexed. Comments and tracked deletions are not, unless `--include comments,deletions`. Insertions are indexed.
+Text, Markdown, CSV, and TSV are read as text. HTML is visible text plus a GitHub-flavored table on extract. A hidden void element (`<img aria-hidden="true">`) hides only itself; a hidden element hides its whole subtree, including nested elements of the same name. Markdown heading lines are counted incrementally; setext underlines and closing `#` runs are not text, and `# ...` inside a code fence is not a heading or a title. DOCX paragraphs are numbered in body order. Text comes from `w:t` runs only, with their whitespace, so field codes (`w:instrText`) are not indexed and a space stored as its own run is kept. Entity and character references (`&amp;`, `&#8217;`) are resolved. A paragraph styled `Title`, `Heading1`-`Heading9`, or with an outline level is a heading; it sets the heading path and starts a new container. Nested tables report the outer cell. A `page_hint` is set only when a rendered or explicit page break was seen, and it is marked approximate. PPTX follows `presentation.xml` order; without a slide list, slide parts are ordered by number and masters and layouts are skipped. Shapes are sorted title placeholder first, then position. Speaker notes, headers, footers, and footnotes are indexed. Comments and tracked deletions are not, unless `--include comments,deletions`. Insertions are indexed.
 
 PDF uses the text layer only. A page classified as scanned is listed in `no_text_pages` and is not a hard failure. Encrypted files are skipped.
 
@@ -63,15 +64,15 @@ Sniffing looks at bytes before the extension. A `.txt` that is a PDF is a PDF. A
 
 ## Ignores
 
-Default directories: `.git/`, `.knowwise/`, `node_modules/`, `target/`, `.venv/`, `__pycache__/`, `.DS_Store`. Secret names: `.env`, `.env.*`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `.npmrc`, `.pypirc`, `.netrc`, `credentials*.json`, `*.key`. `*.key` is kept when the bytes are a Keynote package. `.knowwiseignore` uses gitignore syntax and can re-include a secret (`!.env.keep`). A re-included hidden file is indexed. `--no-default-ignores` drops the built-in lists. `--no-ignore` drops VCS ignore files. `formats --json` lists the patterns.
+Default directories: `.git/`, `.knowwise/`, `node_modules/`, `target/`, `.venv/`, `__pycache__/`, `.DS_Store`. Secret names: `.env`, `.env.*`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `.npmrc`, `.pypirc`, `.netrc`, `credentials*.json`, `*.key`. `*.key` is kept when the bytes are a Keynote package. `.knowwiseignore` uses gitignore syntax and can re-include a secret (`!.env.keep`). A re-included hidden file is indexed. Secret names match case-insensitively (`SERVER.KEY`) and through parent directories (`.env/notes.txt`). The built-in lists are matched in memory; nothing is written outside the index directory. `--no-default-ignores` drops the built-in lists. `--no-ignore` drops VCS ignore files. `formats --json` lists the patterns.
 
-Symlinks are not followed unless `--follow-symlinks`. Cycles are tracked by device and inode. The walk does not leave the root unless `--allow-outside-root`.
+Symlinks are not followed unless `--follow-symlinks`. Cycles are tracked by device and inode. The walk does not leave the root unless `--allow-outside-root`. A followed symlink to a directory outside the root is pruned and reported as `outside_root`; the walk does not descend into it.
 
-The default max file size is 256 MiB. Per-file work is capped at 30s and at the memory limit. A panic in an extractor is caught and recorded. Zip archives are capped at 10,000 entries, 64 MiB uncompressed per entry, and a 100:1 ratio.
+The default max file size is 256 MiB. Per-file work is capped at 30s and at the memory limit. A panic in an extractor is caught and recorded. Zip archives are capped at 10,000 entries, 64 MiB uncompressed per entry, and a 100:1 ratio. Only XML and relationship parts count toward the total cap, because only those are read; embedded media does not. FIFOs, sockets, and devices are not read. A file that cannot be opened is `permission_denied` or `io_error`, which are failures.
 
 ## Output and exit codes
 
-Stdout is results. Stderr is logs. Nothing prompts and nothing pages. Progress is emitted only when stderr is a terminal. `clean` without `--yes` exits 2 when stdin is not a terminal.
+Stdout is results. Stderr is logs. Nothing prompts and nothing pages. Progress is emitted only when stderr is a terminal. `clean` without `--yes` exits 2 when stdin is not a terminal. `--help` and `--version` exit 0. A usage error exits 2 and, when the output is JSON, is also printed as `knowwise.error/v1`. Errors follow `--format`: JSON on stdout, or text on stderr for `human`. Argument checks such as `--limit` run before the index is opened. `--format jsonl` prints one search hit per line. `knowwise mcp` never writes an error to stdout. Ctrl-C or SIGTERM cancels `up` or a search refresh at the next file and exits 130; a second signal exits 130 at once.
 
 | code | meaning |
 | --- | --- |
@@ -90,4 +91,4 @@ Skips (legacy, unsupported, too large, encrypted, ignored secret) are not failur
 
 ## MCP
 
-`knowwise mcp` serves the official `rmcp` stdio transport. Tools run on `spawn_blocking` and call the library. The server keeps the index open. There is no HTTP listener.
+`knowwise mcp` serves the official `rmcp` stdio transport. Tools run on `spawn_blocking` and call the library. The server keeps the index open. There is no HTTP listener. A failed tool call returns a tool result with `isError: true` and a `knowwise.error/v1` body; JSON-RPC errors are only for the server failing. `search` accepts `limit` (1-1000), `offset`, `types`, and `paths`. Each call stops when the client cancels it or the transport closes. The server reports the crate version. The `extract` tool calls `Index::extract_file`: the path resolves against the root, and paths outside it (also through a symlink), the index directory, secret names, default-ignored directories, non-regular files, and files over `max_file_size` are refused. The CLI `extract` command is not confined. The `index` tool and search refresh use `options.json`.

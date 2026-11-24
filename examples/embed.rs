@@ -1,4 +1,6 @@
-//! Index a folder, search it, and print the first hit.
+//! Index a folder, search it, and print the search response as JSON.
+//!
+//! This writes the index to `<folder>/.knowwise`, as `knowwise up` does.
 //!
 //! `cargo run -p knowwise-core --example embed -- /path/to/folder liability`
 

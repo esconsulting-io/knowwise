@@ -17,9 +17,12 @@ pub const CAT_SCHEMA: &str = "knowwise.cat/v1";
 /// `knowwise.formats/v1`
 pub const FORMATS_SCHEMA: &str = "knowwise.formats/v1";
 
-pub const INDEX_FORMAT: u32 = 1;
+pub const INDEX_FORMAT: u32 = 3;
 pub const TOKENIZER_ID: &str = "en-v1";
+/// Kept in the config fingerprint for compatibility. Blocks are packed up to
+/// [`CHUNK_MAX_TOKENS`] within a container; there is no lower bound.
 pub const CHUNK_MIN_TOKENS: u32 = 32;
+/// Blocks in one container are packed into chunks of at most this many tokens.
 pub const CHUNK_MAX_TOKENS: u32 = 512;
 
 /// Kind of document KnowWise indexed or detected.
@@ -264,6 +267,7 @@ pub struct PageHint {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct LineRange {
     pub start: u32,
     pub end: u32,
@@ -300,6 +304,7 @@ impl Document {
 
 /// One non-ok indexing outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FileOutcome {
     pub path: String,
     pub reason: ReasonCode,
@@ -310,6 +315,7 @@ pub struct FileOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TypeCount {
     pub indexed: u64,
     pub skipped: u64,
@@ -317,6 +323,7 @@ pub struct TypeCount {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct UpdateReport {
     pub schema: String,
     pub index_root: String,
@@ -336,6 +343,7 @@ pub struct UpdateReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FreshnessReport {
     pub stale: bool,
     pub files_added: u64,
@@ -357,6 +365,7 @@ pub enum RefreshStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RefreshInfo {
     pub status: RefreshStatus,
     pub files_added: u64,
@@ -385,6 +394,7 @@ impl RefreshInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Hit {
     pub rank: u32,
     pub hit_id: String,
@@ -404,6 +414,7 @@ pub struct Hit {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SearchResponse {
     pub schema: String,
     pub query: String,
@@ -419,6 +430,7 @@ pub struct SearchResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct StatusReport {
     pub schema: String,
     pub index_root: String,
@@ -436,6 +448,7 @@ pub struct StatusReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CatResult {
     pub schema: String,
     pub path: String,
@@ -446,6 +459,7 @@ pub struct CatResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FormatInfo {
     pub id: &'static str,
     pub extensions: &'static [&'static str],
@@ -457,6 +471,7 @@ pub struct FormatInfo {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct IgnoreLists {
     pub directories: &'static [&'static str],
     pub junk_files: &'static [&'static str],
@@ -466,6 +481,7 @@ pub struct IgnoreLists {
 
 /// Progress event for a long index or refresh.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ProgressEvent {
     pub files_done: u64,
     pub files_total: u64,

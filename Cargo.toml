@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/knowwise-core",
     "crates/knowwise",
@@ -11,7 +11,7 @@ exclude = ["fuzz"]
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.89"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["KnowWise contributors"]
 
 [workspace.lints.rust]

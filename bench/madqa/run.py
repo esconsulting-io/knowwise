@@ -15,7 +15,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from agent import PAPER_K, FakeModel, run_variant_a, run_variant_b, run_variant_c
+from agent import PAPER_K, SEARCH_ROUNDS, FakeModel, run_variant_a, run_variant_b, run_variant_c
 from knowwise_search import find_binary
 from manifest import write_manifest
 from score import load_jsonl, page_recall
@@ -73,28 +73,39 @@ def main() -> int:
         out = args.out
 
     work = Path(tempfile.mkdtemp(prefix="knowwise-madqa-corpus-"))
-    shutil.copytree(source, work, dirs_exist_ok=True, symlinks=True)
-    index_corpus(binary, work)
-
     model = FakeModel()
     rows = []
-    for item in load_jsonl(questions):
-        if args.variant == "A":
-            produced = run_variant_a(work, item["question"], model, args.k)
-        else:
-            produced = run_variant_b(work, item["question"], model, args.k)
-        rows.append(
-            {
-                "id": item["id"],
-                "question": item["question"],
-                "answer": produced["answer"],
-                "citations": produced["citations"],
-                "search_history": produced["search_history"],
-            }
-        )
+    try:
+        shutil.copytree(source, work, dirs_exist_ok=True, symlinks=True)
+        index_corpus(binary, work)
+        for item in load_jsonl(questions):
+            if args.variant == "A":
+                produced = run_variant_a(work, item["question"], model, args.k)
+            else:
+                produced = run_variant_b(work, item["question"], model, args.k)
+            rows.append(
+                {
+                    "id": item["id"],
+                    "question": item["question"],
+                    "answer": produced["answer"],
+                    "citations": produced["citations"],
+                    "search_history": produced["search_history"],
+                }
+            )
+    finally:
+        # The working copy and its index are scratch; the results file is kept.
+        shutil.rmtree(work, ignore_errors=True)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    write_manifest(out.with_suffix(".manifest.json"), binary, args.variant, model.name, PROMPT)
+    write_manifest(
+        out.with_suffix(".manifest.json"),
+        binary,
+        args.variant,
+        model.name,
+        PROMPT,
+        k=args.k,
+        rounds=SEARCH_ROUNDS,
+    )
     recall = page_recall(rows, load_jsonl(questions))
     print(json.dumps({"variant": args.variant, "page_recall": recall, "results": str(out)}))
     if args.dry_run and recall < 1.0:

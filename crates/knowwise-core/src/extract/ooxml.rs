@@ -205,7 +205,7 @@ fn parse_word_part(
             }
             Event::Text(e) => {
                 if in_para && (del_depth == 0 || opts.include_deletions) {
-                    let text = e.unescape().unwrap_or_default();
+                    let text = e.xml10_content();
                     if !text.trim().is_empty() {
                         para_text.push_str(&text);
                         saw_text = true;
@@ -543,7 +543,7 @@ fn parse_slide_shapes(xml: &[u8]) -> Vec<ShapeAcc> {
             Event::Text(e) => {
                 if let Some(shape) = stack.last_mut() {
                     if shape.in_para {
-                        shape.current.push_str(&e.unescape().unwrap_or_default());
+                        shape.current.push_str(&e.xml10_content());
                     }
                 }
             }
@@ -729,7 +729,7 @@ fn core_title(xml: &[u8]) -> String {
                 }
             }
             Ok(Event::Text(e)) if in_title => {
-                title.push_str(&e.unescape().unwrap_or_default());
+                title.push_str(&e.xml10_content());
             }
             Ok(Event::End(e)) => {
                 if local_name(e.local_name().as_ref()) == "title" {
@@ -833,9 +833,8 @@ fn read_named<R: Read + Seek>(
     Some(buf)
 }
 
-fn local_name(bytes: &[u8]) -> String {
-    let s = String::from_utf8_lossy(bytes);
-    s.rsplit(':').next().unwrap_or("").to_string()
+fn local_name(name: &str) -> String {
+    name.rsplit(':').next().unwrap_or(name).to_string()
 }
 
 fn attr_map(e: &quick_xml::events::BytesStart<'_>) -> Vec<(String, String)> {
@@ -844,10 +843,13 @@ fn attr_map(e: &quick_xml::events::BytesStart<'_>) -> Vec<(String, String)> {
         .map(|a| {
             let local = local_name(a.key.local_name().as_ref());
             let key = match a.key.prefix() {
-                Some(prefix) => format!("{}:{local}", String::from_utf8_lossy(prefix.as_ref())),
+                Some(prefix) => format!("{}:{local}", prefix.as_ref()),
                 None => local,
             };
-            let val = a.unescape_value().unwrap_or_default().into_owned();
+            let val = a
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .unwrap_or_default()
+                .into_owned();
             (key, val)
         })
         .collect()

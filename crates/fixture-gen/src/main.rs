@@ -385,7 +385,30 @@ fn zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
         }
         writer.finish().unwrap();
     }
-    cursor.into_inner()
+    let mut bytes = cursor.into_inner();
+    // zip records the host OS in the central directory. Force Unix so a
+    // Windows regeneration matches the committed bytes.
+    force_zip_host_unix(&mut bytes);
+    bytes
+}
+
+fn force_zip_host_unix(bytes: &mut [u8]) {
+    let Some(eocd) = bytes.windows(4).rposition(|w| w == *b"PK\x05\x06") else {
+        return;
+    };
+    if eocd + 22 > bytes.len() {
+        return;
+    }
+    let cd_off = u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+    let mut pos = cd_off;
+    while pos + 46 <= bytes.len() && bytes[pos..pos + 4] == *b"PK\x01\x02" {
+        bytes[pos + 5] = 3;
+        let name_len = u16::from_le_bytes(bytes[pos + 28..pos + 30].try_into().unwrap()) as usize;
+        let extra_len = u16::from_le_bytes(bytes[pos + 30..pos + 32].try_into().unwrap()) as usize;
+        let comment_len =
+            u16::from_le_bytes(bytes[pos + 32..pos + 34].try_into().unwrap()) as usize;
+        pos += 46 + name_len + extra_len + comment_len;
+    }
 }
 
 fn cfb_with(streams: &[(&str, &[u8])]) -> Vec<u8> {

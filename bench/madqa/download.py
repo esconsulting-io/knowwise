@@ -1,46 +1,54 @@
 #!/usr/bin/env python3
-"""Download a MADQA split. Refuses to run until the license flag is passed.
+"""Fetch MADQA questions and document links from Hugging Face; optionally the PDFs.
 
-The PDFs are not redistributed with KnowWise. This script is the only place
-that talks to Hugging Face, and nothing in the test suite calls it.
+Needs HUGGINGFACE_TOKEN (the dataset is gated). MADQA is CC BY-NC 4.0 and the PDFs are
+under the DocumentCloud terms. PDFs are fetched slowly, one at a time, and are resumable.
 """
-
 from __future__ import annotations
 
 import argparse
-import sys
+import os
+import time
 from pathlib import Path
 
-HF_DATASET = "OxRML/MADQA"
-HF_REVISION = "ac23a32"
+import pandas as pd
+import requests
+
+BASE = "https://huggingface.co/datasets/OxRML/MADQA/resolve/main/"
+HERE = Path(__file__).resolve().parent
+
+
+def hf(path: str, dest: Path) -> None:
+    r = requests.get(BASE + path, headers={"Authorization": "Bearer " + os.environ["HUGGINGFACE_TOKEN"]}, timeout=60)
+    r.raise_for_status()
+    dest.write_bytes(r.content)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--split", default="dev", choices=["train", "dev", "test"])
-    parser.add_argument("--out", type=Path, default=Path("bench/madqa/data"))
-    parser.add_argument(
-        "--i-understand-the-license",
-        action="store_true",
-        help="Required. MADQA is CC BY-NC 4.0 and the PDFs follow the DocumentCloud terms.",
-    )
-    args = parser.parse_args()
-    if not args.i_understand_the_license:
-        print(
-            "Refusing to download. MADQA is CC BY-NC 4.0 and the PDFs are under the "
-            "DocumentCloud terms. Re-run with --i-understand-the-license if that is acceptable.",
-            file=sys.stderr,
-        )
-        return 2
-    try:
-        from datasets import load_dataset
-    except ImportError:
-        print("Install the `datasets` package, then re-run this command.", file=sys.stderr)
-        return 2
-    args.out.mkdir(parents=True, exist_ok=True)
-    dataset = load_dataset(HF_DATASET, split=args.split, revision=HF_REVISION)
-    dataset.save_to_disk(str(args.out / args.split))
-    print(f"saved {args.split} ({len(dataset)} rows) to {args.out / args.split}")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--split", default="dev")
+    ap.add_argument("--pdfs", action="store_true", help="also download PDFs (all 800 unless --dev-docs-only)")
+    ap.add_argument("--dev-docs-only", action="store_true")
+    ap.add_argument("--delay", type=float, default=1.0)
+    a = ap.parse_args()
+    d = HERE / "data"; (d / "pdfs").mkdir(parents=True, exist_ok=True)
+    hf(f"data/{a.split}-00000-of-00001.parquet", d / f"{a.split}.parquet")
+    hf("data/documents/document_urls-00000-of-00001.parquet", d / "document_urls.parquet")
+    if not a.pdfs:
+        return 0
+    urls = dict(pd.read_parquet(d / "document_urls.parquet").itertuples(index=False))
+    if a.dev_docs_only:
+        q = pd.read_parquet(d / f"{a.split}.parquet")
+        keep = {e["document"] for ev in q.evidence for e in ev}
+        urls = {k: v for k, v in urls.items() if k in keep}
+    for i, (name, url) in enumerate(urls.items(), 1):
+        out = d / "pdfs" / name
+        if out.exists():
+            continue
+        r = requests.get(url, timeout=120)
+        if r.status_code != 200 or not r.content.startswith(b"%PDF"):
+            print(f"FAILED {name}: HTTP {r.status_code}"); continue
+        out.write_bytes(r.content); print(f"{i}/{len(urls)} {name}"); time.sleep(a.delay)
     return 0
 
 

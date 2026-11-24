@@ -55,7 +55,14 @@ fn walk(root: &Path) -> Vec<std::path::PathBuf> {
             if path.is_dir() && !path.is_symlink() {
                 stack.push(path);
             } else {
-                out.push(path.strip_prefix(root).unwrap().to_path_buf());
+                let rel = path.strip_prefix(root).unwrap();
+                // The committed tree has a symlink. Windows checkouts and the
+                // generator's non-Unix fallback are not the same bytes.
+                #[cfg(not(unix))]
+                if rel == std::path::Path::new("link-to-readme.txt") {
+                    continue;
+                }
+                out.push(rel.to_path_buf());
             }
         }
     }

@@ -1,0 +1,3 @@
+# The corpus is compared byte for byte with the generator. Keep checkout
+# bytes identical on Windows, where core.autocrlf would otherwise rewrite text.
+fixtures/corpus/** -text

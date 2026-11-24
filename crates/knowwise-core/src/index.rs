@@ -323,8 +323,8 @@ impl Index {
                     if let Some(meta) = manifest.docs.get(&cand.rel_path) {
                         if meta.content_hash == item.meta.content_hash && !opts.rebuild {
                             if let Some(slot) = manifest.docs.get_mut(&cand.rel_path) {
-                                slot.mtime_ns = cand.mtime_ns;
-                                slot.size = cand.size;
+                                slot.mtime_ns = item.meta.mtime_ns;
+                                slot.size = item.meta.size;
                             }
                             report.files_unchanged += 1;
                             continue;
@@ -419,9 +419,9 @@ impl Index {
         Ok(report)
     }
 
-    /// Freshness from size and mtime. Directory packages are hashed, because a directory mtime does not cover the files inside.
+    /// Freshness from size and mtime. A same-size mtime change is confirmed with the content hash. Directory packages are hashed, because a directory mtime does not cover the files inside.
     pub fn freshness(&self) -> Result<FreshnessReport> {
-        let manifest = store::load_manifest(&self.index_dir)?;
+        let mut manifest = store::load_manifest(&self.index_dir)?;
         let opts = UpdateOptions {
             threads: 1,
             ..UpdateOptions::default()
@@ -429,19 +429,39 @@ impl Index {
         let walked = discover::walk(&self.root, Some(&self.index_dir), &opts);
         let mut added = 0u64;
         let mut changed = 0u64;
+        let mut healed = false;
         let mut seen = std::collections::HashSet::new();
         for cand in walked.files {
             if cand.ignored_secret || cand.size > opts.max_file_size {
                 continue;
             }
             seen.insert(cand.rel_path.clone());
-            match manifest.docs.get(&cand.rel_path) {
-                None => added += 1,
-                Some(meta) if file_changed(meta, &cand) => {
-                    changed += 1;
-                }
-                _ => {}
+            let Some(meta) = manifest.docs.get(&cand.rel_path) else {
+                added += 1;
+                continue;
+            };
+            if !file_changed(meta, &cand) {
+                continue;
             }
+            // macOS can revise a file's mtime when the file is read. A same-size
+            // change is confirmed with the content hash so that revision is not
+            // a stale index.
+            if !cand.is_dir_package && meta.size == cand.size {
+                if let Ok(hash) = hash_candidate(&cand) {
+                    if hash == meta.content_hash {
+                        let mtime = settled_mtime(&cand);
+                        if let Some(slot) = manifest.docs.get_mut(&cand.rel_path) {
+                            slot.mtime_ns = mtime;
+                        }
+                        healed = true;
+                        continue;
+                    }
+                }
+            }
+            changed += 1;
+        }
+        if healed {
+            let _ = store::store_manifest(&self.index_dir, &manifest);
         }
         let deleted = manifest.docs.keys().filter(|p| !seen.contains(*p)).count() as u64;
         Ok(FreshnessReport {
@@ -1076,7 +1096,7 @@ fn finish_prepared(
             doc_id,
             content_hash: hash,
             size: cand.size,
-            mtime_ns: cand.mtime_ns,
+            mtime_ns: settled_mtime(cand),
             doc_type: document.doc_type.as_str().to_string(),
             chunks: chunks_n,
             best_effort: document.best_effort,
@@ -1269,6 +1289,16 @@ fn compile_globs(patterns: &[String]) -> Result<Option<globset::GlobSet>> {
 
 fn content_id(rel: &str) -> String {
     blake3::hash(rel.as_bytes()).to_hex().to_string()
+}
+
+fn settled_mtime(cand: &Candidate) -> i64 {
+    if cand.is_dir_package {
+        return cand.mtime_ns;
+    }
+    match std::fs::metadata(&cand.abs_path) {
+        Ok(meta) if meta.is_file() && meta.len() == cand.size => discover::mtime_ns(&meta),
+        _ => cand.mtime_ns,
+    }
 }
 
 fn file_changed(meta: &store::DocMeta, cand: &Candidate) -> bool {

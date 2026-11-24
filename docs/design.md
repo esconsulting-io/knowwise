@@ -37,7 +37,7 @@ A block is one chunk when it is between 32 and 512 tokens. Smaller blocks in the
 
 ## Incremental updates
 
-Unchanged size and mtime skip the file. Packages are always rehashed. The same hash updates metadata only. A new hash re-extracts, deletes the old `doc_id`, and adds the new chunks. A rename that keeps the bytes reuses the stored blob. Deleted paths are removed. The manifest is written after the tantivy commit, via a temp file, fsync, and rename. Commits are batched. Search only returns hits whose `doc_id` is in the manifest, so a crash between commit and manifest cannot return a hit that `cat` cannot load. Orphan blobs are not collected in 0.2.
+Unchanged size and mtime skip the file. A same-size mtime change is checked with the content hash; a matching hash updates the stored mtime and does not re-extract. Packages are always rehashed. The same hash updates metadata only. A new hash re-extracts, deletes the old `doc_id`, and adds the new chunks. A rename that keeps the bytes reuses the stored blob. Deleted paths are removed. The manifest is written after the tantivy commit, via a temp file, fsync, and rename. Commits are batched. Search only returns hits whose `doc_id` is in the manifest, so a crash between commit and manifest cannot return a hit that `cat` cannot load. Orphan blobs are not collected in 0.2.
 
 `up` takes an exclusive lock and waits `--lock-timeout` (default 30s), then exits 5. Search does not lock for a read. A refresh that cannot lock reports `skipped_locked` and searches the snapshot it already has. A directory that is not writable reports `skipped_readonly`.
 

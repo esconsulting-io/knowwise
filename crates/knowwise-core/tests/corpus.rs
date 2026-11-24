@@ -2,7 +2,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use knowwise_core::{
     extract, ExtractOptions, Index, IndexOptions, Locator, RefreshMode, RefreshStatus,
@@ -42,14 +43,11 @@ fn copy_tree(src: &Path, dst: &Path) {
 }
 
 fn temp_corpus() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "knowwise-corpus-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // Parallel tests can sample the clock in the same tick. A counter keeps
+    // each copy in its own directory so the symlink create cannot collide.
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("knowwise-corpus-{}-{}", std::process::id(), n));
     copy_tree(&repo_corpus(), &dir);
     dir
 }

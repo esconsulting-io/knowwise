@@ -16,7 +16,10 @@ def binary() -> str:
     for rel in ("target/release/knowwise", "target/debug/knowwise"):
         if (ROOT / rel).is_file():
             return str(ROOT / rel)
-    return shutil.which("knowwise") or SystemExit("knowwise binary not found; cargo build --release")
+    found = shutil.which("knowwise")
+    if found:
+        return found
+    raise SystemExit("knowwise binary not found; cargo build --release")
 
 
 def _run(args: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
@@ -44,7 +47,7 @@ def cat(corpus: Path, file: str, page: int, max_chars: int = 6000) -> str:
     out = p.stdout
     try:
         body = json.loads(out)
-        out = body.get("text") or body.get("content") or json.dumps(body)
+        out = body.get("markdown") or body.get("text") or body.get("content") or json.dumps(body)
     except json.JSONDecodeError:
         pass
     return (out or p.stderr)[:max_chars]

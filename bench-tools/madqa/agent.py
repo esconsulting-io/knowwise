@@ -32,18 +32,27 @@ TOOLS = [
 ]
 
 
+def _token() -> str:
+    tok = os.environ.get("OPENROUTER_API_TOKEN") or os.environ.get("OPENROUTER_TOKEN")
+    if not tok:
+        raise RuntimeError("Set OPENROUTER_API_TOKEN or OPENROUTER_TOKEN")
+    return tok
+
+
 def chat(model: str, messages: list[dict], retries: int = 4) -> dict:
+    last_err = ""
     for i in range(retries):
         try:
             r = requests.post(URL, timeout=180,
-                headers={"Authorization": "Bearer " + os.environ["OPENROUTER_API_TOKEN"]},
+                headers={"Authorization": "Bearer " + _token()},
                 json={"model": model, "messages": messages, "tools": TOOLS, "temperature": 0})
             if r.status_code == 200 and "choices" in r.json():
                 return r.json()
-        except requests.RequestException:
-            pass
+            last_err = f"HTTP {r.status_code}: {r.text[:300]}"
+        except requests.RequestException as e:
+            last_err = repr(e)
         time.sleep(2 ** i)
-    raise RuntimeError("OpenRouter call failed")
+    raise RuntimeError(f"OpenRouter call failed ({last_err})")
 
 
 def _loc(hit: dict) -> int | None:
@@ -69,10 +78,12 @@ def run_question(corpus: Path, question: str, model: str, T: int = 10, k: int = 
             name = c["function"]["name"]
             try:
                 a = json.loads(c["function"]["arguments"] or "{}")
+                if not isinstance(a, dict):
+                    a = {}
             except json.JSONDecodeError:
                 a = {}
             if name == "answer":
-                final = {"answer": a.get("answer", ""), "citations": a.get("citations", [])}
+                final = {"answer": a.get("answer", ""), "citations": a.get("citations") or []}
                 break
             if name == "search":
                 hits = kw.search(corpus, a.get("query", ""), k)
@@ -80,8 +91,12 @@ def run_question(corpus: Path, question: str, model: str, T: int = 10, k: int = 
                 out = json.dumps([{"file": h["path"], "page": _loc(h), "snippet": h.get("snippet", "")[:300]}
                                   for h in hits])
             elif name == "read_page":
-                out = kw.cat(corpus, a.get("file", ""), int(a.get("page") or 1))
-                history.append({"read": [a.get("file"), a.get("page")]})
+                try:
+                    page = int(a.get("page") or 1)
+                except (TypeError, ValueError):
+                    page = 1
+                out = kw.cat(corpus, a.get("file", ""), page)
+                history.append({"read": [a.get("file"), page]})
             else:
                 out = "unknown tool"
             msgs.append({"role": "tool", "tool_call_id": c["id"], "content": out})

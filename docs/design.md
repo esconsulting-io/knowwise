@@ -32,7 +32,7 @@ Hits are ordered by score descending, then path, then chunk ordinal. At most 10,
 
 ## Chunks
 
-Blocks in the same container are packed greedily into chunks of up to 512 tokens. A block larger than 512 tokens is split on lines, then words. A container is a page, a slide, a part, or a heading, so a chunk does not cross a page or a heading. Each chunk stores a line map: for every block in it, the chunk lines it occupies and its source locator. After retrieval the locator is narrowed to a window of about five lines through that map, so skipped blank lines and empty paragraphs do not shift it. A DOCX or PPTX paragraph is not split by the narrowing. Snippets default to 240 characters centered on the match. `--snippet-lines` and `--full-chunk` are alternatives. Highlights are `[start, end)` Unicode scalar offsets into the snippet. The ellipsis is U+2026.
+Blocks in the same container are packed greedily into chunks of up to 512 tokens. A block larger than 512 tokens is split on lines, then words. A container is a page, a slide, a part, or a heading, so a chunk does not cross a page or a heading. Each chunk stores a line map: for every block in it, the chunk lines it occupies and its source locator. After retrieval the locator is narrowed to a window of about five lines through that map, so skipped blank lines and empty paragraphs do not shift it. A DOCX or PPTX paragraph is not split by the narrowing. Snippets default to 240 characters centered on the densest run of matches, and do not start or end inside a word. A snippet word matches when the en-v1 analyzer turns it into a query term (equality, not prefix), the same rule search uses. `--snippet-lines` and `--full-chunk` are alternatives. Highlights are `[start, end)` Unicode scalar offsets into the snippet. The ellipsis is U+2026.
 
 `doc_id` is the BLAKE3 of the relative path. `hit_id` is `h_<16 hex>:<chunk ordinal>`. A prefix that matches more than one file is refused. `content_hash` is the BLAKE3 of the file bytes.
 
@@ -54,7 +54,7 @@ When stdout is JSON the same failure is `knowwise.error/v1` with `"error": "no_i
 
 ## What gets indexed
 
-Text, Markdown, CSV, and TSV are read as text. HTML is visible text plus a GitHub-flavored table on extract. DOCX paragraphs are numbered in body order. A `page_hint` is set only when a rendered or explicit page break was seen, and it is marked approximate. PPTX follows `presentation.xml` order. Shapes are sorted title placeholder first, then position. Speaker notes, headers, footers, and footnotes are indexed. Comments and tracked deletions are not, unless `--include comments,deletions`. Insertions are indexed.
+Text, Markdown, CSV, and TSV are read as text. HTML is visible text plus a GitHub-flavored table on extract. A hidden void element (`<img aria-hidden="true">`) hides only itself; a hidden element hides its whole subtree, including nested elements of the same name. Markdown heading lines are counted incrementally; setext underlines and closing `#` runs are not text, and `# ...` inside a code fence is not a heading or a title. DOCX paragraphs are numbered in body order. Text comes from `w:t` runs only, with their whitespace, so field codes (`w:instrText`) are not indexed and a space stored as its own run is kept. Entity and character references (`&amp;`, `&#8217;`) are resolved. A paragraph styled `Title`, `Heading1`-`Heading9`, or with an outline level is a heading; it sets the heading path and starts a new container. Nested tables report the outer cell. A `page_hint` is set only when a rendered or explicit page break was seen, and it is marked approximate. PPTX follows `presentation.xml` order; without a slide list, slide parts are ordered by number and masters and layouts are skipped. Shapes are sorted title placeholder first, then position. Speaker notes, headers, footers, and footnotes are indexed. Comments and tracked deletions are not, unless `--include comments,deletions`. Insertions are indexed.
 
 PDF uses the text layer only. A page classified as scanned is listed in `no_text_pages` and is not a hard failure. Encrypted files are skipped.
 
@@ -68,7 +68,7 @@ Default directories: `.git/`, `.knowwise/`, `node_modules/`, `target/`, `.venv/`
 
 Symlinks are not followed unless `--follow-symlinks`. Cycles are tracked by device and inode. The walk does not leave the root unless `--allow-outside-root`. A followed symlink to a directory outside the root is pruned and reported as `outside_root`; the walk does not descend into it.
 
-The default max file size is 256 MiB. Per-file work is capped at 30s and at the memory limit. A panic in an extractor is caught and recorded. Zip archives are capped at 10,000 entries, 64 MiB uncompressed per entry, and a 100:1 ratio.
+The default max file size is 256 MiB. Per-file work is capped at 30s and at the memory limit. A panic in an extractor is caught and recorded. Zip archives are capped at 10,000 entries, 64 MiB uncompressed per entry, and a 100:1 ratio. Only XML and relationship parts count toward the total cap, because only those are read; embedded media does not. FIFOs, sockets, and devices are not read. A file that cannot be opened is `permission_denied` or `io_error`, which are failures.
 
 ## Output and exit codes
 

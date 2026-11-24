@@ -38,7 +38,7 @@ pub fn extract_docx(path: &Path, opts: &ExtractOptions) -> Extraction {
             return Extraction::skipped(DocType::Docx, ReasonCode::Corrupt, err.to_string())
         }
     };
-    if let Some(err) = check_archive(&mut archive, opts) {
+    if let Some(err) = check_archive(&mut archive, opts, DocType::Docx) {
         return err;
     }
     let names = names_of(&mut archive);
@@ -118,6 +118,260 @@ pub fn extract_docx(path: &Path, opts: &ExtractOptions) -> Extraction {
     Extraction::ok(doc)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordText {
+    None,
+    /// `w:t`: visible run text.
+    Run,
+    /// `w:delText`: tracked deletion, indexed with `--include deletions`.
+    Deleted,
+    /// `w:instrText`: field code (`HYPERLINK ...`, `PAGE`), never indexed.
+    Instr,
+}
+
+/// Parser state for one Word part (body, header, footer, footnotes, comments).
+struct WordState<'a> {
+    part: &'a str,
+    opts: &'a ExtractOptions,
+    page: u32,
+    para_index: u32,
+    in_para: bool,
+    para_text: String,
+    para_page: u32,
+    para_heading: Option<u8>,
+    saw_text: bool,
+    bump_after: bool,
+    broke_before_text: bool,
+    del_depth: u32,
+    text: WordText,
+    /// Open tables, outermost first: (row, col). Nested tables keep the
+    /// outer position so a nested row does not bump the outer counter.
+    tables: Vec<(u32, u32)>,
+    table_index: u32,
+    cell_depth: u32,
+    heading_seq: u32,
+    heading_path: Vec<String>,
+}
+
+impl<'a> WordState<'a> {
+    fn new(part: &'a str, opts: &'a ExtractOptions) -> Self {
+        Self {
+            part,
+            opts,
+            page: 1,
+            para_index: 0,
+            in_para: false,
+            para_text: String::new(),
+            para_page: 1,
+            para_heading: None,
+            saw_text: false,
+            bump_after: false,
+            broke_before_text: false,
+            del_depth: 0,
+            text: WordText::None,
+            tables: Vec::new(),
+            table_index: 0,
+            cell_depth: 0,
+            heading_seq: 0,
+            heading_path: Vec::new(),
+        }
+    }
+
+    fn accepts_text(&self) -> bool {
+        self.in_para
+            && match self.text {
+                WordText::Run => self.del_depth == 0 || self.opts.include_deletions,
+                WordText::Deleted => self.opts.include_deletions,
+                WordText::None | WordText::Instr => false,
+            }
+    }
+
+    fn push_text(&mut self, text: &str) {
+        if !self.accepts_text() {
+            return;
+        }
+        // Whitespace-only runs are kept: Word often stores the space between
+        // two words as its own run.
+        if !text.trim().is_empty() {
+            self.saw_text = true;
+        }
+        self.para_text.push_str(text);
+    }
+
+    fn start(&mut self, name: &str, attrs: &[(String, String)], saw_break: &mut bool) {
+        match name {
+            "p" => {
+                self.in_para = true;
+                self.para_index += 1;
+                self.para_text.clear();
+                self.saw_text = false;
+                self.para_page = self.page;
+                self.para_heading = None;
+                self.broke_before_text = false;
+            }
+            "t" => self.text = WordText::Run,
+            "delText" => self.text = WordText::Deleted,
+            "instrText" => self.text = WordText::Instr,
+            "del" => self.del_depth += 1,
+            "pStyle" if self.in_para => {
+                if let Some(level) = attr(attrs, "val").and_then(heading_level_of_style) {
+                    self.para_heading = Some(level);
+                }
+            }
+            "outlineLvl" if self.in_para => {
+                if let Some(level) = attr(attrs, "val").and_then(|v| v.parse::<u8>().ok()) {
+                    // 0-8 are outline levels; 9 is body text.
+                    if level < 9 {
+                        self.para_heading = Some(level + 1);
+                    }
+                }
+            }
+            "tbl" => {
+                if self.tables.is_empty() {
+                    self.table_index += 1;
+                    self.tables.push((0, 0));
+                } else {
+                    let outer = *self.tables.last().unwrap();
+                    self.tables.push(outer);
+                }
+            }
+            "tr" => {
+                if self.tables.len() == 1 {
+                    if let Some(top) = self.tables.last_mut() {
+                        top.0 += 1;
+                        top.1 = 0;
+                    }
+                }
+            }
+            "tc" => {
+                if self.tables.len() == 1 {
+                    if let Some(top) = self.tables.last_mut() {
+                        top.1 += 1;
+                    }
+                }
+                if !self.tables.is_empty() {
+                    self.cell_depth += 1;
+                }
+            }
+            "tab" | "br" | "cr" if self.in_para => {
+                if name == "br" && attr(attrs, "type") == Some("page") {
+                    self.page_break(saw_break);
+                } else if self.text != WordText::Instr {
+                    self.para_text.push(' ');
+                }
+            }
+            "lastRenderedPageBreak" => self.page_break(saw_break),
+            _ => {}
+        }
+    }
+
+    fn page_break(&mut self, saw_break: &mut bool) {
+        *saw_break = true;
+        if self.saw_text {
+            self.bump_after = true;
+        } else if !self.broke_before_text {
+            self.page += 1;
+            self.para_page = self.page;
+            self.broke_before_text = true;
+        }
+    }
+
+    fn end(&mut self, name: &str, doc: &mut Document) {
+        match name {
+            "p" if self.in_para => self.finish_paragraph(doc),
+            "t" | "delText" | "instrText" => self.text = WordText::None,
+            "del" => self.del_depth = self.del_depth.saturating_sub(1),
+            "tbl" => {
+                self.tables.pop();
+            }
+            "tc" => self.cell_depth = self.cell_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    fn finish_paragraph(&mut self, doc: &mut Document) {
+        let text = normalize_text(self.para_text.trim());
+        if !text.is_empty() {
+            let table = match self.tables.first() {
+                Some(&(row, col)) if self.cell_depth > 0 && self.table_index > 0 => {
+                    Some(TablePos {
+                        index: self.table_index,
+                        row: row.max(1),
+                        col: col.max(1),
+                    })
+                }
+                _ => None,
+            };
+            let use_part = if table.is_some() { "table" } else { self.part };
+            let heading = self
+                .para_heading
+                .filter(|_| table.is_none() && self.part == "body");
+            let kind = if let Some(level) = heading {
+                self.heading_seq += 1;
+                self.heading_path
+                    .truncate(usize::from(level.saturating_sub(1)));
+                self.heading_path.push(text.clone());
+                BlockKind::Heading { level }
+            } else {
+                BlockKind::Paragraph
+            };
+            let heading_path = if self.part == "body" {
+                self.heading_path.clone()
+            } else {
+                Vec::new()
+            };
+            doc.blocks.push(Block {
+                text,
+                locator: Locator::Docx {
+                    paragraph_start: self.para_index,
+                    paragraph_end: self.para_index,
+                    part: Some(use_part.to_string()),
+                    page_hint: None,
+                    table,
+                },
+                kind,
+                heading_path,
+                // The page stays the last segment: page hints parse it back.
+                container: format!("{use_part}:{}:{}", self.heading_seq, self.para_page),
+            });
+        }
+        self.in_para = false;
+        self.para_text.clear();
+        self.saw_text = false;
+        if self.bump_after {
+            self.page += 1;
+            self.bump_after = false;
+        }
+    }
+}
+
+/// `Heading1`..`Heading9`, `heading 2`, and `Title` style ids.
+fn heading_level_of_style(style: &str) -> Option<u8> {
+    let compact: String = style
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if compact == "title" {
+        return Some(1);
+    }
+    let digits = compact.strip_prefix("heading")?;
+    match digits.parse::<u8>() {
+        Ok(n @ 1..=9) => Some(n),
+        _ => None,
+    }
+}
+
+/// The text of `&amp;`, `&#8217;` and the other predefined or character
+/// references, which quick-xml delivers as separate events.
+fn resolve_ref(reference: &quick_xml::events::BytesRef<'_>) -> Option<String> {
+    if let Ok(Some(ch)) = reference.resolve_char_ref() {
+        return Some(ch.to_string());
+    }
+    let name = reference.xml10_content();
+    quick_xml::escape::resolve_predefined_entity(&name).map(str::to_string)
+}
+
 fn parse_word_part(
     bytes: &[u8],
     part: &str,
@@ -129,20 +383,7 @@ fn parse_word_part(
     reader.config_mut().check_end_names = false;
     let mut buf = Vec::new();
     let mut depth = 0u32;
-    let mut page = 1u32;
-    let mut para_index = 0u32;
-    let mut in_para = false;
-    let mut para_text = String::new();
-    let mut para_page = 1u32;
-    let mut saw_text = false;
-    let mut bump_after = false;
-    let mut broke_before_text = false;
-    let mut del_depth = 0u32;
-    let mut table_depth = 0u32;
-    let mut table_index = 0u32;
-    let mut row = 0u32;
-    let mut col = 0u32;
-    let mut in_cell = false;
+    let mut state = WordState::new(part, opts);
     loop {
         if depth > MAX_DEPTH {
             doc.best_effort = true;
@@ -159,203 +400,31 @@ fn parse_word_part(
             Event::Start(e) => {
                 depth += 1;
                 let name = local_name(e.local_name().as_ref());
-                handle_word_start(
-                    &name,
-                    &attr_map(&e),
-                    opts,
-                    &mut in_para,
-                    &mut para_index,
-                    &mut para_text,
-                    &mut para_page,
-                    &mut saw_text,
-                    &mut page,
-                    &mut bump_after,
-                    &mut broke_before_text,
-                    &mut del_depth,
-                    &mut table_depth,
-                    &mut table_index,
-                    &mut row,
-                    &mut col,
-                    &mut in_cell,
-                    saw_break,
-                );
+                state.start(&name, &attr_map(&e), saw_break);
             }
             Event::Empty(e) => {
                 let name = local_name(e.local_name().as_ref());
-                handle_word_start(
-                    &name,
-                    &attr_map(&e),
-                    opts,
-                    &mut in_para,
-                    &mut para_index,
-                    &mut para_text,
-                    &mut para_page,
-                    &mut saw_text,
-                    &mut page,
-                    &mut bump_after,
-                    &mut broke_before_text,
-                    &mut del_depth,
-                    &mut table_depth,
-                    &mut table_index,
-                    &mut row,
-                    &mut col,
-                    &mut in_cell,
-                    saw_break,
-                );
+                state.start(&name, &attr_map(&e), saw_break);
+                // An empty element opens and closes at once.
+                if matches!(name.as_str(), "t" | "delText" | "instrText" | "p") {
+                    state.end(&name, doc);
+                }
             }
-            Event::Text(e) => {
-                if in_para && (del_depth == 0 || opts.include_deletions) {
-                    let text = e.xml10_content();
-                    if !text.trim().is_empty() {
-                        para_text.push_str(&text);
-                        saw_text = true;
-                    }
+            Event::Text(e) => state.push_text(&e.xml10_content()),
+            Event::GeneralRef(r) => {
+                if let Some(text) = resolve_ref(&r) {
+                    state.push_text(&text);
                 }
             }
             Event::End(e) => {
                 depth = depth.saturating_sub(1);
                 let name = local_name(e.local_name().as_ref());
-                match name.as_str() {
-                    "p" if in_para => {
-                        let text = normalize_text(para_text.trim());
-                        if !text.is_empty() {
-                            let table = if in_cell && table_index > 0 {
-                                Some(TablePos {
-                                    index: table_index,
-                                    row: row.max(1),
-                                    col: col.max(1),
-                                })
-                            } else {
-                                None
-                            };
-                            let use_part = if table.is_some() { "table" } else { part };
-                            doc.blocks.push(Block {
-                                text,
-                                locator: Locator::Docx {
-                                    paragraph_start: para_index,
-                                    paragraph_end: para_index,
-                                    part: Some(use_part.to_string()),
-                                    page_hint: None,
-                                    table,
-                                },
-                                kind: BlockKind::Paragraph,
-                                heading_path: Vec::new(),
-                                container: format!("{use_part}:{para_page}"),
-                            });
-                        }
-                        in_para = false;
-                        para_text.clear();
-                        saw_text = false;
-                        if bump_after {
-                            page += 1;
-                            bump_after = false;
-                        }
-                    }
-                    "del" => del_depth = del_depth.saturating_sub(1),
-                    "tbl" => table_depth = table_depth.saturating_sub(1),
-                    "tc" => in_cell = false,
-                    _ => {}
-                }
+                state.end(&name, doc);
             }
             Event::Eof => break,
             _ => {}
         }
         buf.clear();
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_word_start(
-    name: &str,
-    attrs: &[(String, String)],
-    _opts: &ExtractOptions,
-    in_para: &mut bool,
-    para_index: &mut u32,
-    para_text: &mut String,
-    para_page: &mut u32,
-    saw_text: &mut bool,
-    page: &mut u32,
-    bump_after: &mut bool,
-    broke_before_text: &mut bool,
-    del_depth: &mut u32,
-    table_depth: &mut u32,
-    table_index: &mut u32,
-    row: &mut u32,
-    col: &mut u32,
-    in_cell: &mut bool,
-    saw_break: &mut bool,
-) {
-    match name {
-        "p" => {
-            *in_para = true;
-            *para_index += 1;
-            para_text.clear();
-            *saw_text = false;
-            *para_page = *page;
-            *broke_before_text = false;
-        }
-        "del" => {
-            *del_depth += 1;
-        }
-        "tbl" => {
-            *table_depth += 1;
-            if *table_depth == 1 {
-                *table_index += 1;
-                *row = 0;
-                *col = 0;
-            }
-        }
-        "tr" if *table_depth > 0 => {
-            *row += 1;
-            *col = 0;
-        }
-        "tc" if *table_depth > 0 => {
-            *col += 1;
-            *in_cell = true;
-        }
-        "tab" | "br" if *in_para => {
-            if name == "br" && attr(attrs, "type") == Some("page") {
-                note_page_break(
-                    saw_text,
-                    page,
-                    para_page,
-                    bump_after,
-                    saw_break,
-                    broke_before_text,
-                );
-            } else if *in_para {
-                para_text.push(' ');
-            }
-        }
-        "lastRenderedPageBreak" => {
-            note_page_break(
-                saw_text,
-                page,
-                para_page,
-                bump_after,
-                saw_break,
-                broke_before_text,
-            );
-        }
-        _ => {}
-    }
-}
-
-fn note_page_break(
-    saw_text: &bool,
-    page: &mut u32,
-    para_page: &mut u32,
-    bump_after: &mut bool,
-    saw_break: &mut bool,
-    broke_before_text: &mut bool,
-) {
-    *saw_break = true;
-    if *saw_text {
-        *bump_after = true;
-    } else if !*broke_before_text {
-        *page += 1;
-        *para_page = *page;
-        *broke_before_text = true;
     }
 }
 
@@ -379,7 +448,7 @@ pub fn extract_pptx(path: &Path, opts: &ExtractOptions) -> Extraction {
             return Extraction::skipped(DocType::Pptx, ReasonCode::Corrupt, err.to_string())
         }
     };
-    if let Some(err) = check_archive(&mut archive, opts) {
+    if let Some(err) = check_archive(&mut archive, opts, DocType::Pptx) {
         return err;
     }
     let Some(pres) = read_named(&mut archive, "ppt/presentation.xml", opts) else {
@@ -409,7 +478,8 @@ pub fn extract_pptx(path: &Path, opts: &ExtractOptions) -> Extraction {
             doc.best_effort = true;
             continue;
         };
-        let mut shapes = parse_slide_shapes(&xml);
+        let (mut shapes, truncated) = parse_slide_shapes(&xml);
+        doc.best_effort |= truncated;
         shapes.sort_by(|a, b| a.rank.cmp(&b.rank).then(a.y.cmp(&b.y)).then(a.x.cmp(&b.x)));
         let slide_title = shapes
             .iter()
@@ -458,7 +528,8 @@ pub fn extract_pptx(path: &Path, opts: &ExtractOptions) -> Extraction {
             if let Some(notes_target) = notes_target(&rel_bytes) {
                 let notes_path = join_rel(&path, &notes_target);
                 if let Some(notes_xml) = read_named(&mut archive, &notes_path, opts) {
-                    let notes_shapes = parse_slide_shapes(&notes_xml);
+                    let (notes_shapes, truncated) = parse_slide_shapes(&notes_xml);
+                    doc.best_effort |= truncated;
                     let mut npara = 0u32;
                     for shape in &notes_shapes {
                         for text in &shape.paras {
@@ -503,23 +574,32 @@ struct ShapeAcc {
     paras: Vec<String>,
     current: String,
     in_para: bool,
+    /// Inside `a:t`, the only element whose text is slide text.
+    in_text: bool,
     placed: bool,
 }
 
-fn parse_slide_shapes(xml: &[u8]) -> Vec<ShapeAcc> {
+/// Shapes with text, and whether parsing stopped early (depth limit or a
+/// malformed part), which makes the document best effort.
+fn parse_slide_shapes(xml: &[u8]) -> (Vec<ShapeAcc>, bool) {
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().check_end_names = false;
     let mut buf = Vec::new();
     let mut stack: Vec<ShapeAcc> = Vec::new();
     let mut done: Vec<ShapeAcc> = Vec::new();
     let mut depth = 0u32;
+    let mut truncated = false;
     loop {
         if depth > MAX_DEPTH {
+            truncated = true;
             break;
         }
         let event = match reader.read_event_into(&mut buf) {
             Ok(ev) => ev,
-            Err(_) => break,
+            Err(_) => {
+                truncated = true;
+                break;
+            }
         };
         match event {
             Event::Start(e) => {
@@ -532,6 +612,11 @@ fn parse_slide_shapes(xml: &[u8]) -> Vec<ShapeAcc> {
                 let name = local_name(e.local_name().as_ref());
                 let attrs = attr_map(&e);
                 on_shape_start(&name, &attrs, &mut stack);
+                if name == "t" {
+                    if let Some(shape) = stack.last_mut() {
+                        shape.in_text = false;
+                    }
+                }
                 if name == "br" {
                     if let Some(shape) = stack.last_mut() {
                         if shape.in_para {
@@ -542,14 +627,28 @@ fn parse_slide_shapes(xml: &[u8]) -> Vec<ShapeAcc> {
             }
             Event::Text(e) => {
                 if let Some(shape) = stack.last_mut() {
-                    if shape.in_para {
+                    if shape.in_para && shape.in_text {
                         shape.current.push_str(&e.xml10_content());
+                    }
+                }
+            }
+            Event::GeneralRef(r) => {
+                if let Some(shape) = stack.last_mut() {
+                    if shape.in_para && shape.in_text {
+                        if let Some(text) = resolve_ref(&r) {
+                            shape.current.push_str(&text);
+                        }
                     }
                 }
             }
             Event::End(e) => {
                 depth = depth.saturating_sub(1);
                 let name = local_name(e.local_name().as_ref());
+                if name == "t" {
+                    if let Some(shape) = stack.last_mut() {
+                        shape.in_text = false;
+                    }
+                }
                 if name == "p" {
                     if let Some(shape) = stack.last_mut() {
                         if shape.in_para {
@@ -575,7 +674,7 @@ fn parse_slide_shapes(xml: &[u8]) -> Vec<ShapeAcc> {
         }
         buf.clear();
     }
-    done
+    (done, truncated)
 }
 
 fn on_shape_start(name: &str, attrs: &[(String, String)], stack: &mut Vec<ShapeAcc>) {
@@ -587,6 +686,7 @@ fn on_shape_start(name: &str, attrs: &[(String, String)], stack: &mut Vec<ShapeA
             paras: Vec::new(),
             current: String::new(),
             in_para: false,
+            in_text: false,
             placed: false,
         });
         return;
@@ -611,6 +711,7 @@ fn on_shape_start(name: &str, attrs: &[(String, String)], stack: &mut Vec<ShapeA
             shape.in_para = true;
             shape.current.clear();
         }
+        "t" => shape.in_text = true,
         _ => {}
     }
 }
@@ -619,11 +720,29 @@ fn slide_order(presentation: &[u8], rels: &[u8]) -> Vec<String> {
     let ids = attr_values(presentation, "sldId", "r:id");
     let map = rel_targets(rels);
     if ids.is_empty() {
-        return map.into_values().filter(|t| t.contains("slide")).collect();
+        // No sldIdLst: take the slide parts only (not masters or layouts),
+        // ordered by their number so slide10 follows slide9.
+        let mut slides: Vec<(u32, String)> = map
+            .into_values()
+            .filter_map(|target| slide_number(&target).map(|n| (n, target)))
+            .collect();
+        slides.sort();
+        return slides.into_iter().map(|(_, target)| target).collect();
     }
     ids.into_iter()
         .filter_map(|id| map.get(&id).cloned())
         .collect()
+}
+
+/// `slides/slide12.xml` -> 12. Masters, layouts and notes are `None`.
+fn slide_number(target: &str) -> Option<u32> {
+    let file = target.rsplit('/').next()?;
+    let dir_ok = target.contains("slides/") || !target.contains('/');
+    let n = file.strip_prefix("slide")?.strip_suffix(".xml")?;
+    if !dir_ok {
+        return None;
+    }
+    n.parse().ok()
 }
 
 fn notes_target(rels: &[u8]) -> Option<String> {
@@ -731,6 +850,11 @@ fn core_title(xml: &[u8]) -> String {
             Ok(Event::Text(e)) if in_title => {
                 title.push_str(&e.xml10_content());
             }
+            Ok(Event::GeneralRef(r)) if in_title => {
+                if let Some(text) = resolve_ref(&r) {
+                    title.push_str(&text);
+                }
+            }
             Ok(Event::End(e)) => {
                 if local_name(e.local_name().as_ref()) == "title" {
                     break;
@@ -745,62 +869,44 @@ fn core_title(xml: &[u8]) -> String {
     normalize_text(title.trim())
 }
 
+/// Archive limits. Every entry is checked for path traversal, its declared
+/// size, and its compression ratio. Only XML and relationship parts count
+/// toward the total, because those are the only parts read: a deck full of
+/// photos is not a resource problem.
 fn check_archive<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     opts: &ExtractOptions,
+    doc_type: DocType,
 ) -> Option<Extraction> {
+    let fail =
+        |reason: ReasonCode, detail: String| Some(Extraction::skipped(doc_type, reason, detail));
     if archive.len() > MAX_ENTRIES {
-        return Some(Extraction::skipped(
-            DocType::Docx,
-            ReasonCode::ResourceLimit,
-            "zip entry count",
-        ));
+        return fail(ReasonCode::ResourceLimit, "zip entry count".into());
     }
     let mut total = 0u64;
     for i in 0..archive.len() {
         let entry = match archive.by_index(i) {
             Ok(e) => e,
-            Err(err) => {
-                return Some(Extraction::skipped(
-                    DocType::Docx,
-                    ReasonCode::Corrupt,
-                    err.to_string(),
-                ));
-            }
+            Err(err) => return fail(ReasonCode::Corrupt, err.to_string()),
         };
         let name = match entry.name() {
-            Ok(name) => name,
-            Err(err) => {
-                return Some(Extraction::skipped(
-                    DocType::Docx,
-                    ReasonCode::Corrupt,
-                    err.to_string(),
-                ));
-            }
+            Ok(name) => name.to_string(),
+            Err(err) => return fail(ReasonCode::Corrupt, err.to_string()),
         };
-        if name.split('/').any(|p| p == "..") {
-            return Some(Extraction::skipped(
-                DocType::Docx,
-                ReasonCode::Corrupt,
-                "zip path",
-            ));
+        if name.split(['/', '\\']).any(|p| p == "..") {
+            return fail(ReasonCode::Corrupt, "zip path".into());
         }
         let size = entry.size();
         let compressed = entry.compressed_size().max(1);
         if size > MAX_ENTRY || (size > 1_048_576 && size / compressed > MAX_RATIO) {
-            return Some(Extraction::skipped(
-                DocType::Docx,
-                ReasonCode::ResourceLimit,
-                "zip entry size",
-            ));
+            return fail(ReasonCode::ResourceLimit, "zip entry size".into());
         }
-        total = total.saturating_add(size);
-        if total > opts.memory_limit.max(MAX_ENTRY) {
-            return Some(Extraction::skipped(
-                DocType::Docx,
-                ReasonCode::ResourceLimit,
-                "zip total size",
-            ));
+        let read_part = name.ends_with(".xml") || name.ends_with(".rels");
+        if read_part {
+            total = total.saturating_add(size);
+            if total > opts.memory_limit.max(MAX_ENTRY) {
+                return fail(ReasonCode::ResourceLimit, "zip total size".into());
+            }
         }
     }
     None
@@ -861,4 +967,125 @@ fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .iter()
         .find(|(k, _)| k == name || k.ends_with(&prefixed))
         .map(|(_, v)| v.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn package(parts: &[(&str, &str)]) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("kw-ooxml-{}-{n}.zip", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, body) in parts {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        path
+    }
+
+    const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+
+    fn docx_blocks(body: &str, opts: &ExtractOptions) -> Vec<Block> {
+        let xml =
+            format!(r#"<?xml version="1.0"?><w:document {W}><w:body>{body}</w:body></w:document>"#);
+        let path = package(&[("word/document.xml", &xml)]);
+        let extraction = extract_docx(&path, opts);
+        let _ = std::fs::remove_file(&path);
+        extraction.document.blocks
+    }
+
+    #[test]
+    fn docx_keeps_entities_split_runs_and_drops_field_codes() {
+        let blocks = docx_blocks(
+            r#"<w:p><w:r><w:t>AT&amp;T &lt;3 caf&#233;</w:t></w:r></w:p>
+               <w:p><w:r><w:t>Hello</w:t></w:r><w:r><w:t xml:space="preserve"> </w:t></w:r><w:r><w:t>world</w:t></w:r></w:p>
+               <w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> HYPERLINK "http://x" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>link text</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            &ExtractOptions::default(),
+        );
+        let texts: Vec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts, vec!["AT&T <3 caf\u{e9}", "Hello world", "link text"]);
+    }
+
+    #[test]
+    fn docx_headings_set_kind_path_and_container() {
+        let blocks = docx_blocks(
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Scope</w:t></w:r></w:p>
+               <w:p><w:r><w:t>Body one</w:t></w:r></w:p>
+               <w:p><w:pPr><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>Detail</w:t></w:r></w:p>
+               <w:p><w:r><w:t>Body two</w:t></w:r></w:p>"#,
+            &ExtractOptions::default(),
+        );
+        assert_eq!(blocks[0].kind, BlockKind::Heading { level: 1 });
+        assert_eq!(blocks[2].kind, BlockKind::Heading { level: 2 });
+        assert_eq!(
+            blocks[3].heading_path,
+            vec!["Scope".to_string(), "Detail".to_string()]
+        );
+        assert_ne!(blocks[1].container, blocks[3].container);
+    }
+
+    #[test]
+    fn docx_deleted_text_needs_the_include_flag() {
+        let body = r#"<w:p><w:r><w:t>kept</w:t></w:r><w:del><w:r><w:delText> removed</w:delText></w:r></w:del></w:p>"#;
+        let plain = docx_blocks(body, &ExtractOptions::default());
+        assert_eq!(plain[0].text, "kept");
+        let with = docx_blocks(
+            body,
+            &ExtractOptions {
+                include_deletions: true,
+                ..ExtractOptions::default()
+            },
+        );
+        assert_eq!(with[0].text, "kept removed");
+    }
+
+    #[test]
+    fn nested_tables_keep_the_outer_cell_position() {
+        let blocks = docx_blocks(
+            r#"<w:tbl><w:tr><w:tc><w:tbl><w:tr><w:tc><w:p><w:r><w:t>inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>after inner</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>second</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            &ExtractOptions::default(),
+        );
+        let pos = |text: &str| match &blocks.iter().find(|b| b.text == text).unwrap().locator {
+            Locator::Docx { table, .. } => table.clone().unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((pos("inner").row, pos("inner").col), (1, 1));
+        assert_eq!((pos("after inner").row, pos("after inner").col), (1, 1));
+        assert_eq!((pos("second").row, pos("second").col), (1, 2));
+    }
+
+    #[test]
+    fn pptx_resolves_entities() {
+        let pres = r#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst><p:sldId r:id="rId2"/></p:sldIdLst></p:presentation>"#;
+        let rels = r#"<Relationships><Relationship Id="rId2" Target="slides/slide1.xml"/></Relationships>"#;
+        let slide = r#"<p:sld xmlns:p="p" xmlns:a="a"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>R&amp;D budget</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let path = package(&[
+            ("ppt/presentation.xml", pres),
+            ("ppt/_rels/presentation.xml.rels", rels),
+            ("ppt/slides/slide1.xml", slide),
+        ]);
+        let extraction = extract_pptx(&path, &ExtractOptions::default());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(extraction.document.blocks[0].text, "R&D budget");
+    }
+
+    #[test]
+    fn fallback_slide_order_is_numeric_and_skips_layouts() {
+        let rels = r#"<Relationships>
+            <Relationship Id="rId1" Target="slideMasters/slideMaster1.xml"/>
+            <Relationship Id="rId10" Target="slides/slide10.xml"/>
+            <Relationship Id="rId2" Target="slides/slide2.xml"/>
+            <Relationship Id="rId3" Target="slideLayouts/slideLayout1.xml"/>
+        </Relationships>"#;
+        let order = slide_order(b"<p:presentation/>", rels.as_bytes());
+        assert_eq!(order, vec!["slides/slide2.xml", "slides/slide10.xml"]);
+    }
 }

@@ -389,3 +389,42 @@ fn followed_symlinks_outside_the_root_are_pruned() {
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&outside);
 }
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_is_a_permission_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_dir("perm");
+    let locked = root.join("locked.txt");
+    fs::write(&locked, "cormorant\n").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&locked).is_ok() {
+        eprintln!("skipping: this user can read a mode-000 file");
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+    let index = Index::create(&root, IndexOptions::default()).unwrap();
+    let report = index.update(&UpdateOptions::default()).unwrap();
+    assert!(report
+        .outcomes
+        .iter()
+        .any(|o| o.path == "locked.txt" && o.reason == ReasonCode::PermissionDenied));
+    assert_eq!(report.files_failed, 1);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn snippets_contain_a_match_deep_in_a_chunk() {
+    let root = temp_dir("snippet");
+    let body = format!(
+        "{} the liability clause applies here\n",
+        "filler ".repeat(80)
+    );
+    fs::write(root.join("long.txt"), body).unwrap();
+    let index = build(&root, UpdateOptions::default());
+    let hit = &search_disabled(&index, "liability").hits[0];
+    assert!(hit.snippet.contains("liability"), "{}", hit.snippet);
+    assert_eq!(hit.highlights.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}

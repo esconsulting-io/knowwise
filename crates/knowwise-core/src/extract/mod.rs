@@ -61,24 +61,30 @@ pub fn extract_path(path: &Path, opts: &ExtractOptions) -> Extraction {
     if path.is_dir() {
         return dispatch(path, opts);
     }
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.len() > opts.memory_limit.max(1) && meta.len() > 512 * 1024 * 1024 => {
-            // The per-file size cap is applied by the indexer via max_file_size.
-            // This branch only guards absurd reads inside extract itself.
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            return Extraction::skipped(
-                DocType::Text,
-                ReasonCode::PermissionDenied,
-                err.to_string(),
-            );
-        }
-        Err(err) => {
-            return Extraction::skipped(DocType::Text, ReasonCode::IoError, err.to_string());
-        }
-        _ => {}
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => return io_failure(&err),
+    };
+    // FIFOs, sockets and devices are never read: a FIFO or /dev/zero would
+    // block or stream forever.
+    if !meta.is_file() {
+        return Extraction::skipped(DocType::Text, ReasonCode::Unsupported, "not a regular file");
+    }
+    // Opened once here so an unreadable file is a permission failure, not an
+    // "unsupported" result from the sniffer.
+    if let Err(err) = std::fs::File::open(path) {
+        return io_failure(&err);
     }
     dispatch(path, opts)
+}
+
+fn io_failure(err: &std::io::Error) -> Extraction {
+    let reason = if err.kind() == std::io::ErrorKind::PermissionDenied {
+        ReasonCode::PermissionDenied
+    } else {
+        ReasonCode::IoError
+    };
+    Extraction::skipped(DocType::Text, reason, err.to_string())
 }
 
 fn dispatch(path: &Path, opts: &ExtractOptions) -> Extraction {
@@ -151,10 +157,7 @@ fn dispatch(path: &Path, opts: &ExtractOptions) -> Extraction {
             }
         }
         Detected::Unsupported { detail } => {
-            let doc_type = match detail {
-                "spreadsheet" => DocType::Text,
-                _ => DocType::Text,
-            };
+            let doc_type = DocType::Text;
             let reason = if detail == "corrupt" {
                 ReasonCode::Corrupt
             } else {

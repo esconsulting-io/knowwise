@@ -60,12 +60,17 @@ pub fn extract_html_bytes(bytes: &[u8]) -> Extraction {
             Token::StartTag(tag) => {
                 let name = lossy(&tag.name).to_ascii_lowercase();
                 if !skip.is_empty() {
-                    if is_skipped_element(&name) && !tag.self_closing {
+                    // Track every open element inside a hidden subtree, so a
+                    // nested element of the same name cannot end the hiding.
+                    if !tag.self_closing && !is_void_element(&name) {
                         skip.push(name);
                     }
                     continue;
                 }
-                if should_skip(&name, &tag.attributes) && !tag.self_closing {
+                if should_skip(&name, &tag.attributes)
+                    && !tag.self_closing
+                    && !is_void_element(&name)
+                {
                     flush(
                         &mut acc,
                         &mut doc,
@@ -81,7 +86,9 @@ pub fn extract_html_bytes(bytes: &[u8]) -> Extraction {
                     skip.push(name);
                     continue;
                 }
-                if tag.self_closing && should_skip(&name, &tag.attributes) {
+                // A hidden void element (`<img aria-hidden="true">`) has no
+                // end tag. It is dropped by itself and hides nothing after it.
+                if should_skip(&name, &tag.attributes) {
                     continue;
                 }
                 match name.as_str() {
@@ -183,8 +190,10 @@ pub fn extract_html_bytes(bytes: &[u8]) -> Extraction {
             Token::EndTag(tag) => {
                 let name = lossy(&tag.name).to_ascii_lowercase();
                 if !skip.is_empty() {
-                    if skip.last().map(|s| s == &name).unwrap_or(false) {
-                        skip.pop();
+                    // An end tag closes the nearest open element of that name
+                    // and any unclosed elements inside it (`<p>` without `</p>`).
+                    if let Some(pos) = skip.iter().rposition(|s| s == &name) {
+                        skip.truncate(pos);
                     }
                     continue;
                 }
@@ -514,6 +523,26 @@ fn should_skip(
     false
 }
 
+fn is_void_element(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
 fn is_skipped_element(name: &str) -> bool {
     matches!(name, "script" | "style" | "template" | "noscript")
 }
@@ -581,5 +610,48 @@ fn line_of(starts: &[usize], offset: usize) -> u32 {
     match starts.binary_search(&offset) {
         Ok(i) => i as u32 + 1,
         Err(i) => i.max(1) as u32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(html: &str) -> Vec<String> {
+        extract_html_bytes(html.as_bytes())
+            .document
+            .blocks
+            .into_iter()
+            .map(|b| b.text)
+            .collect()
+    }
+
+    #[test]
+    fn a_hidden_void_element_hides_only_itself() {
+        let found = texts(
+            r#"<p><img aria-hidden="true" src="icon.svg"> Visible after icon</p><p>Second <br hidden> line</p>"#,
+        );
+        let joined = found.join(" | ");
+        assert!(joined.contains("Visible after icon"), "{joined}");
+        assert!(joined.contains("Second"), "{joined}");
+        assert!(joined.contains("line"), "{joined}");
+    }
+
+    #[test]
+    fn nested_elements_do_not_end_a_hidden_subtree() {
+        let found = texts(r#"<div hidden><div>inner</div>SECRET</div><p>shown</p>"#);
+        let joined = found.join(" | ");
+        assert!(!joined.contains("SECRET"), "{joined}");
+        assert!(!joined.contains("inner"), "{joined}");
+        assert!(joined.contains("shown"), "{joined}");
+    }
+
+    #[test]
+    fn an_unclosed_element_inside_a_hidden_subtree_is_closed_with_it() {
+        let found =
+            texts(r#"<section style="display: none"><p>gone<li>also gone</section><p>kept</p>"#);
+        let joined = found.join(" | ");
+        assert!(!joined.contains("gone"), "{joined}");
+        assert!(joined.contains("kept"), "{joined}");
     }
 }

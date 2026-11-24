@@ -181,23 +181,32 @@ fn split_large(blocks: &[Block]) -> Vec<Piece> {
     out
 }
 
+/// Split one over-long line into pieces of at most `max_tokens` tokens,
+/// counting tokens the way the tokenizer does (UAX #29 words with a letter or
+/// digit). Cuts fall on word boundaries and keep the original text, so a
+/// CJK line or a long `a,b,c,...` run is split too.
 fn split_words(line: &str, max_tokens: u32) -> Vec<String> {
+    use unicode_segmentation::UnicodeSegmentation;
     let mut out = Vec::new();
-    let mut cur = String::new();
+    let mut start = 0usize;
     let mut n = 0u32;
-    for word in line.split_whitespace() {
-        if n >= max_tokens && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
+    for (offset, segment) in line.split_word_bound_indices() {
+        if !segment.chars().any(|c| c.is_alphanumeric()) {
+            continue;
+        }
+        if n >= max_tokens {
+            let piece = line[start..offset].trim();
+            if !piece.is_empty() {
+                out.push(piece.to_string());
+            }
+            start = offset;
             n = 0;
         }
-        if !cur.is_empty() {
-            cur.push(' ');
-        }
-        cur.push_str(word);
         n += 1;
     }
-    if !cur.is_empty() {
-        out.push(cur);
+    let rest = line[start..].trim();
+    if !rest.is_empty() {
+        out.push(rest.to_string());
     }
     out
 }
@@ -465,6 +474,21 @@ mod tests {
             kind: BlockKind::Paragraph,
             container: container.into(),
         }
+    }
+
+    #[test]
+    fn long_lines_split_on_word_boundaries_by_token_count() {
+        let cjk = "\u{6f22}".repeat(1200);
+        let pieces = split_words(&cjk, 512);
+        assert!(pieces.len() >= 3, "{}", pieces.len());
+        assert!(pieces.iter().all(|p| token_count(p) <= 512));
+        let csv = (0..1100)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let pieces = split_words(&csv, 512);
+        assert_eq!(pieces.len(), 3);
+        assert!(pieces.iter().all(|p| token_count(p) <= 512));
     }
 
     #[test]

@@ -1,0 +1,93 @@
+# Design
+
+KnowWise walks a folder, extracts text with a position for each block, and stores those blocks in a tantivy 0.27 index. Search is BM25 over English tokens. A hit is mapped back to the block it came from.
+
+## Layout
+
+```text
+<root>/.knowwise/
+  VERSION
+  root.json
+  config.toml
+  manifest.bin
+  last-run.json
+  lock
+  .gitignore
+  tantivy/
+  text/ab/<blake3>.lz4
+```
+
+`--index-dir` moves the directory. `root.json` stores the absolute root. Search walks parents until it finds `.knowwise`, the same way git finds `.git`.
+
+`VERSION` is the source of truth for the fingerprint (tokenizer, schema, chunk sizes, include flags, max file size, memory limit, type filter). `config.toml` is a human-readable copy. Editing it does not change behavior. A fingerprint mismatch rebuilds the index unless `--no-auto-rebuild` is set. A newer major format is refused with exit 4 and is never rebuilt.
+
+The index directory is mode `0700` on Unix. It contains a `.gitignore` of `*`. A world-readable directory and a network filesystem (Linux `/proc/mounts`: nfs, cifs, smb, sshfs, rclone, 9p) produce a warning. Writes stay inside the index directory.
+
+## Tokenizer
+
+`en-v1`: Unicode word boundaries, lowercase, ASCII fold, English Snowball stem. Stopwords are kept. BM25 uses k1 = 1.2 and b = 0.75. Field boosts are title ×2, body ×1, path ×0.5. The path field uses `path_v1` (no stemmer). The body is indexed with positions. Queries are the same analyzer. There is no `QueryParser`. A query of only punctuation matches nothing.
+
+Hits are ordered by score descending, then path, then chunk ordinal. At most 10,000 candidates are collected.
+
+## Chunks
+
+A block is one chunk when it is between 32 and 512 tokens. Smaller blocks in the same container are merged up to 512. Larger blocks are split on lines, then words. A container is a page, a slide, a part, or a heading, so a chunk does not cross a page or a heading. After retrieval the locator is narrowed to a window of about five lines. Snippets default to 240 characters centered on the match. `--snippet-lines` and `--full-chunk` are alternatives. Highlights are `[start, end)` Unicode scalar offsets into the snippet. The ellipsis is U+2026.
+
+`doc_id` is the BLAKE3 of the relative path. `hit_id` is `h_<8 hex>:<chunk ordinal>`. `content_hash` is the BLAKE3 of the file bytes.
+
+## Incremental updates
+
+Unchanged size and mtime skip the file. A same-size mtime change is checked with the content hash; a matching hash updates the stored mtime and does not re-extract. Packages are always rehashed. The same hash updates metadata only. A new hash re-extracts, deletes the old `doc_id`, and adds the new chunks. A rename that keeps the bytes reuses the stored blob. Deleted paths are removed. The manifest is written after the tantivy commit, via a temp file, fsync, and rename. Commits are batched. Search only returns hits whose `doc_id` is in the manifest, so a crash between commit and manifest cannot return a hit that `cat` cannot load. Orphan blobs are not collected in 0.2.
+
+`up` takes an exclusive lock and waits `--lock-timeout` (default 30s), then exits 5. Search does not lock for a read. A refresh that cannot lock reports `skipped_locked` and searches the snapshot it already has. A directory that is not writable reports `skipped_readonly`.
+
+## Refresh
+
+`search` checks freshness and, if the tree changed, updates for at most `--refresh-timeout` (default 10s). That cap is per search, not a timer. On timeout the newest committed snapshot is searched and the response says `refresh.status = partial`, `stale = true`. `--no-refresh` and `KNOWWISE_NO_REFRESH=1` set `status = disabled` and `stale = null`. A timeout of 0 checks and does not update. A missing index is exit 3:
+
+```text
+no KnowWise index found for <root> (looked for .knowwise/ in this directory and its parents, or --index-dir). Run: knowwise up [PATH]
+```
+
+When stdout is JSON the same failure is `knowwise.error/v1` with `"error": "no_index"`.
+
+## What gets indexed
+
+Text, Markdown, CSV, and TSV are read as text. HTML is visible text plus a GitHub-flavored table on extract. DOCX paragraphs are numbered in body order. A `page_hint` is set only when a rendered or explicit page break was seen, and it is marked approximate. PPTX follows `presentation.xml` order. Shapes are sorted title placeholder first, then position. Speaker notes, headers, footers, and footnotes are indexed. Comments and tracked deletions are not, unless `--include comments,deletions`. Insertions are indexed.
+
+PDF uses the text layer only. A page classified as scanned is listed in `no_text_pages` and is not a hard failure. Encrypted files are skipped.
+
+Legacy `.doc` and `.ppt` (CFB `WordDocument` or `PowerPoint Document`) are `legacy_unsupported`. Spreadsheets are `unsupported`. Archives and email are `unsupported` and are not opened. Office and iWork packages are recognized by their internal files, not as archives. Pages and Keynote are detected and not extracted.
+
+Sniffing looks at bytes before the extension. A `.txt` that is a PDF is a PDF. A `.doc` that is HTML is HTML.
+
+## Ignores
+
+Default directories: `.git/`, `.knowwise/`, `node_modules/`, `target/`, `.venv/`, `__pycache__/`, `.DS_Store`. Secret names: `.env`, `.env.*`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `.npmrc`, `.pypirc`, `.netrc`, `credentials*.json`, `*.key`. `*.key` is kept when the bytes are a Keynote package. `.knowwiseignore` uses gitignore syntax and can re-include a secret (`!.env.keep`). A re-included hidden file is indexed. `--no-default-ignores` drops the built-in lists. `--no-ignore` drops VCS ignore files. `formats --json` lists the patterns.
+
+Symlinks are not followed unless `--follow-symlinks`. Cycles are tracked by device and inode. The walk does not leave the root unless `--allow-outside-root`.
+
+The default max file size is 256 MiB. Per-file work is capped at 30s and at the memory limit. A panic in an extractor is caught and recorded. Zip archives are capped at 10,000 entries, 64 MiB uncompressed per entry, and a 100:1 ratio.
+
+## Output and exit codes
+
+Stdout is results. Stderr is logs. Nothing prompts and nothing pages. Progress is emitted only when stderr is a terminal. `clean` without `--yes` exits 2 when stdin is not a terminal.
+
+| code | meaning |
+| --- | --- |
+| 0 | success, including a search with at least one hit |
+| 1 | search with no hits |
+| 2 | usage |
+| 3 | no index |
+| 4 | incompatible index |
+| 5 | `up` could not take the lock |
+| 6 | `up --strict` and a file failed |
+| 10 | I/O |
+| 70 | internal |
+| 130 | interrupted |
+
+Skips (legacy, unsupported, too large, encrypted, ignored secret) are not failures. Corrupt, timeout, resource limit, panic, permission, and I/O are failures.
+
+## MCP
+
+`knowwise mcp` serves the official `rmcp` stdio transport. Tools run on `spawn_blocking` and call the library. The server keeps the index open. There is no HTTP listener.

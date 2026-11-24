@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/knowwise-core",
+    "crates/knowwise",
+    "crates/fixture-gen",
+]
+exclude = ["fuzz"]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.89"
+version = "0.2.0"
+authors = ["KnowWise contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

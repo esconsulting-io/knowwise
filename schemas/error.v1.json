@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://knowwise.dev/schemas/error.v1.json",
+  "type": "object",
+  "required": ["schema", "error", "message"],
+  "properties": {
+    "schema": { "const": "knowwise.error/v1" },
+    "error": {
+      "enum": ["no_index", "incompatible_index", "locked", "io_error", "invalid_request", "cancelled", "internal"]
+    },
+    "message": { "type": "string" },
+    "hint": { "type": ["string", "null"] }
+  }
+}

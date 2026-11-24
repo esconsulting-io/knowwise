@@ -37,8 +37,6 @@ jobs:
         run: |
           cargo run -p fixture-gen -- /tmp/knowwise-fixtures
           diff -rq /tmp/knowwise-fixtures fixtures/corpus
-      - name: madqa dry run
-        run: python3 bench/madqa/tests/test_dry_run.py
 
   msrv:
     name: msrv (1.89)

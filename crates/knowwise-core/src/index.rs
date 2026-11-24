@@ -1181,8 +1181,13 @@ fn prepare_file(
     let hash = match hash_candidate(cand) {
         Ok(h) => h,
         Err(err) => {
+            let reason = if err.kind() == std::io::ErrorKind::PermissionDenied {
+                ReasonCode::PermissionDenied
+            } else {
+                ReasonCode::IoError
+            };
             return Err(FileFail {
-                reason: ReasonCode::IoError,
+                reason,
                 detail: Some(err.to_string()),
                 doc_type: None,
                 content_hash: None,

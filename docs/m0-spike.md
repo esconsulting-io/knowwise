@@ -44,7 +44,7 @@ There is no `notify` watcher. Freshness is a stat pass: size and mtime, then BLA
 - The `serde` feature cannot be turned off in 0.2. The on-disk manifest and the public JSON types are the same structs, and disabling it is a compile error.
 - Discovery walks with `ignore` sequentially. A parallel visitor could not share the path filters cleanly, and the corpus is small enough that the walk is not the cost.
 - `Page` and `Key` locator variants exist so the JSON enum can grow. No extractor produces them.
-- Office XML uses `zip` 2.6 and `quick-xml` 0.37.
+- Office XML uses `zip` 9.8 (the 2.6 line is GHSA-m665-v7pm-7grj, patched in 9.0.5) and `quick-xml` 0.37. `ZipFile::name` returns a `Result` in zip 9. Default features stay off; only `deflate` is enabled.
 - A per-file timeout is a `recv_timeout` on a detached thread. Dropping the handle does not kill `pdf_oxide`.
 - Search collects at most 10,000 candidates, then sorts by score, path, and chunk. `total_hits` is the filtered count before pagination.
 - The CLI, the MCP server, and the library landed together. M2 was not a later extraction of the library.

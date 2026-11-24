@@ -768,7 +768,17 @@ fn check_archive<R: Read + Seek>(
                 ));
             }
         };
-        if entry.name().split('/').any(|p| p == "..") {
+        let name = match entry.name() {
+            Ok(name) => name,
+            Err(err) => {
+                return Some(Extraction::skipped(
+                    DocType::Docx,
+                    ReasonCode::Corrupt,
+                    err.to_string(),
+                ));
+            }
+        };
+        if name.split('/').any(|p| p == "..") {
             return Some(Extraction::skipped(
                 DocType::Docx,
                 ReasonCode::Corrupt,
@@ -800,7 +810,9 @@ fn names_of<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Vec<String> {
     let mut names = Vec::new();
     for i in 0..archive.len() {
         if let Ok(e) = archive.by_index(i) {
-            names.push(e.name().replace('\\', "/"));
+            if let Ok(name) = e.name() {
+                names.push(name.replace('\\', "/"));
+            }
         }
     }
     names

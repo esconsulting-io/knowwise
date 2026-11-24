@@ -156,7 +156,10 @@ fn detect_zip<R: Read + Seek>(path: &Path, reader: R) -> Detected {
     let mut names = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
         match archive.by_index(i) {
-            Ok(entry) => names.push(entry.name().replace('\\', "/")),
+            Ok(entry) => match entry.name() {
+                Ok(name) => names.push(name.replace('\\', "/")),
+                Err(_) => return Detected::Unsupported { detail: "corrupt" },
+            },
             Err(_) => return Detected::Unsupported { detail: "corrupt" },
         }
     }

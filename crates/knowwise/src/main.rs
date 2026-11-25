@@ -1,6 +1,7 @@
 //! KnowWise command line. Every command calls `knowwise_core` and nothing private.
 
 mod mcp;
+mod output;
 
 use clap::{ArgAction, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
@@ -8,13 +9,16 @@ use knowwise_core::{
     parse_duration, parse_include, parse_types, CatRef, ExtractOptions, FormatRegistry, Index,
     IndexLocation, RefreshMode, SearchRequest, SnippetMode, UpdateOptions, ERROR_SCHEMA,
 };
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(name = "knowwise", version, about = "Index a folder and search it")]
 struct Cli {
+    /// Output format: `human` (terminal layout), `text` (one tab-separated record per line),
+    /// `md` (Markdown), `json` (one JSON document), or `jsonl` (one JSON value per line;
+    /// search prints one hit per line).
     #[arg(long, global = true, value_enum, env = "KNOWWISE_FORMAT")]
     format: Option<OutFormat>,
     #[arg(long, global = true, env = "KNOWWISE_INDEX_DIR")]
@@ -102,7 +106,11 @@ enum Command {
         lock_timeout: Option<String>,
     },
     /// Keyword search. Punctuation is ignored. There is no query syntax.
+    ///
+    /// Pass `-` as the only keyword to read one query from stdin. With no
+    /// keywords, stdin is not read.
     Search {
+        /// Keywords. Pass `-` alone to read the query from stdin.
         query: Vec<String>,
         #[arg(long, default_value_t = 10)]
         limit: usize,
@@ -128,14 +136,19 @@ enum Command {
         explain: bool,
     },
     /// Print indexed text for a hit id or `path#page=N`.
+    ///
+    /// With no reference, or `-`, read one reference per line from stdin.
     Cat {
-        reference: String,
+        /// Hit id (`h_<hex>:<n>`) or `path#page=N`. Reads stdin when omitted or `-`.
+        reference: Option<String>,
         #[arg(long, default_value_t = 0)]
         context: u32,
     },
     /// Extract one file.
     Extract {
         path: PathBuf,
+        /// Format for this file, overriding the global `--format`.
+        /// `md` is Markdown, `text` is the plain text of each block, and `human` prefixes each block with its locator.
         #[arg(long, value_enum)]
         format: Option<OutFormat>,
         #[arg(long)]
@@ -294,7 +307,7 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             let cancel = install_cancel();
             opts.cancel = cancel;
             let report = index.update(&opts)?;
-            emit(&report, format);
+            output::emit_update(&report, format);
             if strict && report.files_failed > 0 {
                 Ok(6)
             } else {
@@ -322,8 +335,9 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
                     "--limit must be between 1 and 1000",
                 ));
             }
+            let query = search_query(query)?;
             let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
-            let mut request = SearchRequest::new(query.join(" "));
+            let mut request = SearchRequest::new(query);
             request.limit = limit;
             request.offset = offset;
             request.path_globs = path;
@@ -361,17 +375,7 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             }
             request.cancel = install_cancel();
             let response = index.search(&request)?;
-            if format == OutFormat::Jsonl {
-                // One hit per line, for streaming consumers.
-                for hit in &response.hits {
-                    println!(
-                        "{}",
-                        serde_json::to_string(hit).unwrap_or_else(|_| "{}".into())
-                    );
-                }
-            } else {
-                emit(&response, format);
-            }
+            output::emit_search(&response, offset, format);
             if response.hits.is_empty() {
                 Ok(1)
             } else {
@@ -379,13 +383,19 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             }
         }
         Command::Cat { reference, context } => {
+            let references = cat_references(reference)?;
+            let parsed = references
+                .iter()
+                .map(|reference| CatRef::parse(reference))
+                .collect::<knowwise_core::Result<Vec<_>>>()?;
             let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
-            let cat_ref = CatRef::parse(&reference)?;
-            let result = index.cat(&cat_ref, context)?;
-            match format {
-                OutFormat::Json | OutFormat::Jsonl => emit(&result, format),
-                _ => println!("{}", result.markdown),
+            // Resolve every reference before printing, so a later failure
+            // does not leave earlier results on stdout.
+            let mut results = Vec::with_capacity(parsed.len());
+            for cat_ref in &parsed {
+                results.push(index.cat(cat_ref, context)?);
             }
+            output::emit_cats(&results, format);
             Ok(0)
         }
         Command::Extract {
@@ -401,21 +411,13 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             }
             let document = knowwise_core::extract(&path, &opts)?;
             let format = extract_format.unwrap_or(format);
-            match format {
-                OutFormat::Text => {
-                    for block in &document.blocks {
-                        println!("{}", block.text);
-                    }
-                }
-                OutFormat::Json | OutFormat::Jsonl => emit(&document, format),
-                _ => print!("{}", knowwise_core::to_markdown(&document)),
-            }
+            output::emit_document(&path, &document, format);
             Ok(0)
         }
         Command::Status => {
             let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
             let report = index.status()?;
-            emit(&report, format);
+            output::emit_status(&report, format);
             Ok(0)
         }
         Command::Clean { yes } => {
@@ -438,7 +440,7 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
         }
         Command::Formats => {
             let report = FormatRegistry::default().report();
-            emit(&report, format);
+            output::emit_formats(&report, format);
             Ok(0)
         }
         Command::Version => {
@@ -461,6 +463,56 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             clap_complete::generate(shell, &mut cmd, "knowwise", &mut std::io::stdout());
             Ok(0)
         }
+    }
+}
+
+/// Keywords from the arguments. A lone `-` reads one query from stdin
+/// (newlines are spaces). No keywords is an empty query: stdin is left
+/// alone, so a shell `while read` loop is not consumed.
+fn search_query(words: Vec<String>) -> knowwise_core::Result<String> {
+    if !(words.len() == 1 && words[0] == "-") {
+        return Ok(words.join(" "));
+    }
+    let raw = read_stdin("pipe the query on stdin")?;
+    let query = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if query.is_empty() {
+        return Err(knowwise_core::Error::invalid("pipe the query on stdin"));
+    }
+    Ok(query)
+}
+
+/// One reference from the argument, or one reference per non-empty line
+/// from stdin when the argument is absent or `-`.
+fn cat_references(reference: Option<String>) -> knowwise_core::Result<Vec<String>> {
+    if let Some(reference) = reference.filter(|reference| reference != "-") {
+        return Ok(vec![reference]);
+    }
+    let raw = read_stdin("pass a hit id or path, or pipe one reference per line on stdin")?;
+    let references: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    if references.is_empty() {
+        return Err(knowwise_core::Error::invalid(
+            "pass a hit id or path, or pipe one reference per line on stdin",
+        ));
+    }
+    Ok(references)
+}
+
+fn read_stdin(missing: &str) -> knowwise_core::Result<String> {
+    if std::io::stdin().is_terminal() {
+        return Err(knowwise_core::Error::invalid(missing));
+    }
+    let mut raw = String::new();
+    match std::io::stdin().read_to_string(&mut raw) {
+        Ok(_) => Ok(raw),
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            Err(knowwise_core::Error::invalid("stdin is not valid UTF-8"))
+        }
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -497,40 +549,6 @@ fn desired_format(flag: Option<OutFormat>) -> OutFormat {
     } else {
         OutFormat::Json
     }
-}
-
-fn emit<T: serde::Serialize>(value: &T, format: OutFormat) {
-    match format {
-        OutFormat::Json | OutFormat::Jsonl => {
-            println!(
-                "{}",
-                serde_json::to_string(value).unwrap_or_else(|_| "{}".into())
-            );
-        }
-        OutFormat::Human | OutFormat::Md | OutFormat::Text => {
-            if let Ok(json) = serde_json::to_value(value) {
-                print_human(&json);
-            }
-        }
-    }
-}
-
-fn print_human(json: &serde_json::Value) {
-    if let Some(hits) = json.get("hits").and_then(|v| v.as_array()) {
-        if hits.is_empty() {
-            eprintln!("no hits");
-            return;
-        }
-        for hit in hits {
-            let path = hit.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let score = hit.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let snippet = hit.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
-            println!("{score:.3}\t{path}");
-            println!("  {snippet}");
-        }
-        return;
-    }
-    println!("{}", serde_json::to_string_pretty(json).unwrap_or_default());
 }
 
 fn emit_error(err: &knowwise_core::Error, format: OutFormat) {

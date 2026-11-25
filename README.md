@@ -8,14 +8,11 @@ Point it at a folder of PDFs, Word files, slide decks, Markdown, HTML, and plain
 $ knowwise up ./contracts
 $ knowwise search limitation of liability
 8.350   guide.md
-  Liability
-The markdown indemnification cap is forty dollars.
+  Liability The markdown indemnification cap is forty dollars.
 6.858   contract.docx
   Second page limitation of liability.
 4.699   agreement.pdf
-  Master Services Agreement
-Limitation of Liability.
-The aggregate liability cap is one hundred dollars.
+  Master Services Agreement Limitation of Liability. The aggregate liability cap is one hundred dollars.
 ```
 
 The output above is real. It comes from [`fixtures/corpus`](fixtures/corpus), the test folder in this repo.
@@ -110,7 +107,10 @@ knowwise search quarterly revenue forecast
 knowwise search liability --type pdf,docx         # only these formats
 knowwise search liability --path 'contracts/**'   # only these paths
 knowwise search liability --limit 3 --dedupe-docs # top 3, one hit per file
+echo 'quarterly revenue forecast' | knowwise search -
 ```
+
+Pass `-` as the only keyword to read one query from stdin. Newlines are spaces, same as passing the words as arguments. With no keywords, search does not read stdin.
 
 To search from somewhere else, use `--root`:
 
@@ -120,7 +120,17 @@ knowwise --root ~/notes search onboarding checklist
 
 ### Pipe it
 
-When stdout is not a terminal, output is JSON (`knowwise.search/v1`). Use `--format human` or `--format json` to choose.
+When stdout is not a terminal, output is JSON (`knowwise.search/v1`). `--format` selects the shape:
+
+| `--format` | search output |
+| --- | --- |
+| `human` | terminal layout: score, path, and snippet |
+| `text` | one tab-separated line per hit: score, path, locator, hit id, snippet |
+| `md` | Markdown, with the locator and the matched words marked |
+| `json` | one `knowwise.search/v1` document |
+| `jsonl` | one hit per line |
+
+`up`, `status`, `formats`, `cat`, and `extract` take the same five names. `extract --format md` is Markdown you can save, `extract --format text` is the plain text of each block, and `extract --format human` puts the locator in front of each block. A locator looks like `line:3`, `page:1 line:4`, `paragraph:3`, or `slide:2`.
 
 ```console
 $ knowwise search liability | jq -r '.hits[] | "\(.path)\t\(.locator.page // .locator.paragraph_start // .locator.line_start)"'
@@ -161,7 +171,11 @@ knowwise cat agreement.pdf#page=1      # a PDF page
 knowwise cat contract.docx#paragraph=3
 knowwise cat deck.pptx#slide=2
 knowwise cat guide.md#line=10
+echo 'guide.md#line=3' | knowwise cat
+printf '%s\n' 'agreement.pdf#page=1' 'guide.md#line=3' | knowwise cat
 ```
+
+With no reference, or `-`, `cat` reads one reference per line from stdin. A terminal or an empty pipe is a usage error. Every reference is resolved before anything is printed. `--format json` prints one object for one reference and one JSON array for several. `--format jsonl` prints one object per line.
 
 ### Other commands
 

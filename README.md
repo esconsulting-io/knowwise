@@ -31,9 +31,10 @@ The output above is real. It comes from [`fixtures/corpus`](fixtures/corpus), th
 - [Use it as a Rust library](#use-it-as-a-rust-library)
 - [What gets indexed](#what-gets-indexed)
 - [Architecture](#architecture)
-- [MADQA](#madqa)
+- [Document QA benchmark](#document-qa-benchmark)
 - [Exit codes](#exit-codes)
 - [Development](#development)
+- [Contributing](#contributing)
 
 ---
 
@@ -66,7 +67,19 @@ Repeat with `bench/perf/run.sh --count 10000`.
 
 ## Install
 
-Build from source. You need Rust 1.89 or newer.
+### Download a release
+
+Prebuilt binaries for Linux (static, x86_64 and aarch64) and macOS (x86_64 and Apple silicon) are attached to each [GitHub release](https://github.com/esconsulting-io/knowwise/releases), with a `SHA256SUMS.txt`. Unpack the archive and put `knowwise` on your `PATH`:
+
+```bash
+tar -xzf knowwise-v0.3.0-aarch64-apple-darwin.tar.gz
+sudo mv knowwise /usr/local/bin/
+knowwise version
+```
+
+### Build from source
+
+You need Rust 1.89 or newer.
 
 ```bash
 git clone https://github.com/esconsulting-io/knowwise
@@ -267,7 +280,7 @@ The following files are reported and skipped, but are not failures: scanned PDF 
 - **Updates** are incremental and crash-safe. The manifest is written only after the index commits, and search only returns documents that are in the manifest.
 - **Concurrency.** `up` holds an exclusive lock. Searches never take a lock. If a refresh cannot take the lock, the search runs on the last committed snapshot.
 
-The full design is in [docs/design.md](docs/design.md). Spike notes and deviations from the requirements are in [docs/m0-spike.md](docs/m0-spike.md).
+The full design, including why each major dependency was chosen, is in [docs/design.md](docs/design.md).
 
 ### Repository layout
 
@@ -276,26 +289,15 @@ The full design is in [docs/design.md](docs/design.md). Spike notes and deviatio
 | `crates/knowwise-core` | the library: discovery, extraction, chunking, index, search |
 | `crates/knowwise` | the CLI and the MCP server |
 | `crates/fixture-gen` | regenerates `fixtures/corpus` deterministically |
-| `schemas/` | JSON Schemas for `search`, `status`, and error output |
-| `bench/` | perf script and the MADQA document-QA harness |
+| `schemas/` | JSON Schemas for the `search`, `up`, `status`, `cat`, `extract` (document), and error output |
+| `bench/` | perf script and the optional MADQA document-QA harness |
 | `fuzz/` | cargo-fuzz targets for the PDF, ZIP, CFB, and HTML parsers |
 
 ---
 
-## MADQA
+## Document QA benchmark
 
-[`bench/madqa`](bench/madqa/README.md) holds an agentic harness: `thinkingmachines/inkling-small` through OpenRouter, searching with `knowwise search` and reading with `knowwise cat` (`T = 10`, `k = 5`, text-only, no OCR or page images).
-
-**Status: ran `dev` (200 questions over 799 PDFs — 615 indexed / 20,539 chunks, 180 scanned/no-text-layer skipped, 4 corrupt, 0 run errors).**
-
-On the **140 text-layer `dev` questions** (all gold evidence pages indexed in KnowWise):
-
-- **KnowWise `read_page` hit rate**: **88.6% Doc** (`124/140`) / **79.3% Page** (`111/140`)
-- **Citation F1 (all 140 text-layer questions)**: **0.568 Doc F1** / **0.483 Page F1** (58 questions had `citations: []` because `inkling-small` replied in plain text or hit the step cap without calling `answer`)
-- **Citation F1 (82 text-layer questions where the model emitted citations)**: **0.970 Doc F1** / **0.824 Page F1**
-- **Overall `dev` (`n = 200`, including 60 questions on scanned/no-text-layer PDFs)**: **0.401 Doc F1** / **0.338 Page F1**
-
-KnowWise's BM25/index retrieval is performing right at or above the paper's BM25 & managed-RAG baselines on every PDF that has a text layer (cf. MADQA paper test-set Page F1: Human + BM25 79.3%, Claude Sonnet 4.5 + BM25 79.1%, Gemini 3 Pro + Google File Search 70.1%, M3DocRAG 68.2%).
+[`bench/madqa`](bench/madqa/README.md) is an optional harness that runs the [MADQA](https://huggingface.co/datasets/OxRML/MADQA) document-QA dataset with an LLM agent that can only use `knowwise search` and `knowwise cat`. On the `dev` split, for questions whose evidence is in a PDF with a text layer, the agent read a gold evidence document in 88.6% of questions and a gold evidence page in 79.3%. The full results, method, and caveats are in [bench/madqa/README.md](bench/madqa/README.md).
 
 ---
 
@@ -324,6 +326,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 The MADQA harness does not download the dataset by itself. To fetch it and score a real split, see [bench/madqa/README.md](bench/madqa/README.md).
+
+## Contributing
+
+Bug reports, fixes, and new extractors are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, and report security issues privately as described in [SECURITY.md](SECURITY.md). Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

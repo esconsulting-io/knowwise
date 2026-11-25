@@ -6,13 +6,18 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["search", "mcp", "cli", "pdf", "documents"]
+categories = ["command-line-utilities", "text-processing"]
 
 [[bin]]
 name = "knowwise"
 path = "src/main.rs"
 
 [dependencies]
-knowwise-core = { path = "../knowwise-core" }
+knowwise-core = { version = "0.3.0", path = "../knowwise-core" }
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "sync", "time"] }

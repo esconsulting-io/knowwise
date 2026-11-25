@@ -6,7 +6,12 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/knowwise-core"
 readme = "../../README.md"
+keywords = ["search", "bm25", "pdf", "docx", "index"]
+categories = ["text-processing", "filesystem", "parser-implementations"]
 
 [dependencies]
 tantivy = "0.27"
@@ -36,8 +41,8 @@ pdf = ["dep:pdf_oxide"]
 office = []
 html = ["dep:html5gum"]
 iwork = []
-# On-disk manifests and the public JSON types share serde. 0.2 does not
-# compile without this feature; it is default so embedders opt in explicitly
+# On-disk manifests and the public JSON types share serde. The crate does
+# not compile without this feature; it is default so embedders opt in explicitly
 # when they disable default features.
 serde = []
 fuzzing = []

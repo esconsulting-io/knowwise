@@ -30,7 +30,7 @@ pub const DEFAULT_DIRECTORIES: &[&str] = &[
 
 pub const JUNK_FILES: &[&str] = &[".DS_Store"];
 
-const KEYNOTE_EXCEPTION: &str = "A path matching *.key is ignored as a secret unless its bytes are a Keynote package: a ZIP or bundle containing Index/*.iwa, Index.zip, or an iWork '09 index.apxl. PEM and DER keys never match that test. A real Keynote file is not indexed in this version (Pages and Keynote extraction is M3); it is reported as unsupported, not as ignored_secret.";
+const KEYNOTE_EXCEPTION: &str = "A path matching *.key is ignored as a secret unless its bytes are a Keynote package: a ZIP or bundle containing Index/*.iwa, Index.zip, or an iWork '09 index.apxl. PEM and DER keys never match that test. A real Keynote file is not indexed in this version (Pages and Keynote text extraction is not supported yet); it is reported as unsupported, not as ignored_secret.";
 
 const FORMATS: &[FormatInfo] = &[
     FormatInfo {
@@ -130,7 +130,7 @@ const FORMATS: &[FormatInfo] = &[
         fidelity: "best_effort",
         status: "deferred",
         reason_if_skipped: Some("unsupported"),
-        notes: "M3. This version detects the package and does not extract it.",
+        notes: "This version detects the package and does not extract it.",
     },
     FormatInfo {
         id: "key",
@@ -139,7 +139,7 @@ const FORMATS: &[FormatInfo] = &[
         fidelity: "best_effort",
         status: "deferred",
         reason_if_skipped: Some("unsupported"),
-        notes: "M3. A real Keynote file is not treated as a secret. Text extraction is not in this version.",
+        notes: "A real Keynote file is not treated as a secret. Text extraction is not in this version.",
     },
     FormatInfo {
         id: "xlsx",
@@ -175,7 +175,7 @@ const FORMATS: &[FormatInfo] = &[
         fidelity: "none",
         status: "deferred",
         reason_if_skipped: Some("unsupported"),
-        notes: "RTF is a candidate for M3. detail=rtf.",
+        notes: "RTF is not indexed in this version. detail=rtf.",
     },
     FormatInfo {
         id: "epub",

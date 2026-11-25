@@ -120,7 +120,17 @@ knowwise --root ~/notes search onboarding checklist
 
 ### Pipe it
 
-When stdout is not a terminal, output is JSON (`knowwise.search/v1`). Use `--format human` or `--format json` to choose.
+When stdout is not a terminal, output is JSON (`knowwise.search/v1`). `--format` selects the shape:
+
+| `--format` | search output |
+| --- | --- |
+| `human` | terminal layout: score, path, and snippet |
+| `text` | one tab-separated line per hit: score, path, locator, hit id, snippet |
+| `md` | Markdown, with the locator and the matched words marked |
+| `json` | one `knowwise.search/v1` document |
+| `jsonl` | one hit per line |
+
+`up`, `status`, `formats`, `cat`, and `extract` take the same five names. `extract --format md` is Markdown you can save, `extract --format text` is the plain text of each block, and `extract --format human` puts the locator in front of each block. A locator looks like `line:3`, `page:1 line:4`, `paragraph:3`, or `slide:2`.
 
 ```console
 $ knowwise search liability | jq -r '.hits[] | "\(.path)\t\(.locator.page // .locator.paragraph_start // .locator.line_start)"'

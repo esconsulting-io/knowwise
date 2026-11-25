@@ -600,3 +600,184 @@ fn mcp_tool_failures_are_is_error_results() {
     drop(session);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn stdout_ok(args: &[&str]) -> String {
+    let out = run(args);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{args:?}\nstderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn human_text_and_md_are_different_formats() {
+    let dir = small_root("formats-out");
+    std::fs::write(
+        dir.join("guide.md"),
+        "# Liability\n\nThe cap is forty dollars.\n",
+    )
+    .unwrap();
+    let root = dir.to_str().unwrap();
+    stdout_ok(&["--format", "json", "up", root]);
+
+    let up_json = stdout_ok(&["--format", "json", "up", root]);
+    let up_jsonl = stdout_ok(&["--format", "jsonl", "up", root]);
+    let up_human = stdout_ok(&["--format", "human", "up", root]);
+    let up_text = stdout_ok(&["--format", "text", "up", root]);
+    let up_md = stdout_ok(&["--format", "md", "up", root]);
+    assert!(up_json.trim_start().starts_with('{'), "{up_json}");
+    assert!(serde_json::from_str::<serde_json::Value>(&up_json).is_ok());
+    assert!(serde_json::from_str::<serde_json::Value>(&up_jsonl).is_ok());
+    assert_ne!(up_human, up_text);
+    assert_ne!(up_human, up_md);
+    assert_ne!(up_text, up_md);
+    assert_ne!(up_human, up_json);
+    assert!(!up_human.trim_start().starts_with('{'), "{up_human}");
+    assert!(up_human.contains("indexed"), "{up_human}");
+    assert!(up_text.contains("files_indexed\t"), "{up_text}");
+    assert!(up_md.contains("# Update"), "{up_md}");
+
+    let search = |fmt: &str| {
+        stdout_ok(&[
+            "--root",
+            root,
+            "--format",
+            fmt,
+            "search",
+            "--no-refresh",
+            "liability",
+        ])
+    };
+    let human = search("human");
+    let text = search("text");
+    let md = search("md");
+    let json = search("json");
+    let jsonl = search("jsonl");
+    let body: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(body["schema"], "knowwise.search/v1");
+    let hits = body["hits"].as_array().unwrap();
+    assert!(hits.len() >= 2, "{json}");
+    assert_ne!(json, jsonl);
+    assert_eq!(
+        jsonl.lines().filter(|line| !line.is_empty()).count(),
+        hits.len()
+    );
+    for line in jsonl.lines() {
+        let hit: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(hit.get("schema").is_none(), "{hit}");
+        assert!(hit["hit_id"].as_str().unwrap().starts_with("h_"));
+    }
+    assert_ne!(human, text);
+    assert_ne!(human, md);
+    assert_ne!(text, md);
+    assert!(human.contains("\n  "), "{human}");
+    assert!(human.contains('\t'), "{human}");
+    assert!(!human.contains("line:"), "{human}");
+    assert!(!human.trim_start().starts_with('{'));
+    assert_eq!(
+        text.lines().filter(|line| !line.is_empty()).count(),
+        hits.len()
+    );
+    assert!(text.contains("line:"), "{text}");
+    assert!(text.contains('\t'), "{text}");
+    assert!(!text.contains("## "), "{text}");
+    assert!(md.contains("# Search"), "{md}");
+    assert!(md.contains("## "), "{md}");
+    assert!(md.contains("line:"), "{md}");
+    assert!(md.contains("**"), "{md}");
+
+    let hit = &hits[0];
+    let hit_id = hit["hit_id"].as_str().unwrap();
+    let path = hit["path"].as_str().unwrap();
+    let cat = |fmt: &str| stdout_ok(&["--root", root, "--format", fmt, "cat", hit_id]);
+    let cat_human = cat("human");
+    let cat_text = cat("text");
+    let cat_md = cat("md");
+    let cat_json = cat("json");
+    assert!(cat_json.trim_start().starts_with('{'));
+    assert_ne!(cat_human, cat_text);
+    assert_ne!(cat_human, cat_md);
+    assert_ne!(cat_text, cat_md);
+    assert!(cat_human.contains(path), "{cat_human}");
+    assert!(cat_human.contains("line:"), "{cat_human}");
+    assert!(!cat_human.contains("<!--"), "{cat_human}");
+    assert!(!cat_text.contains(path), "{cat_text}");
+    assert!(!cat_text.contains("<!--"), "{cat_text}");
+    assert!(
+        cat_text.to_lowercase().contains("cap") || cat_text.to_lowercase().contains("liability")
+    );
+    assert!(cat_md.starts_with("# "), "{cat_md}");
+    assert!(cat_md.contains(path), "{cat_md}");
+
+    let guide = dir.join("guide.md");
+    let guide = guide.to_str().unwrap();
+    let ex_human = stdout_ok(&["--format", "human", "extract", guide]);
+    let ex_text = stdout_ok(&["--format", "text", "extract", guide]);
+    let ex_md = stdout_ok(&["--format", "md", "extract", guide]);
+    let ex_json = stdout_ok(&["--format", "json", "extract", guide]);
+    assert!(ex_json.trim_start().starts_with('{'));
+    assert_ne!(ex_human, ex_text);
+    assert_ne!(ex_human, ex_md);
+    assert_ne!(ex_text, ex_md);
+    assert!(ex_human.contains("line:"), "{ex_human}");
+    assert!(ex_md.contains("# Liability"), "{ex_md}");
+    assert!(!ex_text.contains('#'), "{ex_text}");
+    assert!(ex_text.contains("Liability"), "{ex_text}");
+    assert!(ex_text.contains("forty dollars"), "{ex_text}");
+
+    let pdf = corpus().join("agreement.pdf");
+    let pdf_human = stdout_ok(&["--format", "human", "extract", pdf.to_str().unwrap()]);
+    let pdf_text = stdout_ok(&["--format", "text", "extract", pdf.to_str().unwrap()]);
+    assert!(pdf_human.contains("page:"), "{pdf_human}");
+    assert!(!pdf_text.contains("page:"), "{pdf_text}");
+    assert_ne!(pdf_human, pdf_text);
+
+    let docx = corpus().join("contract.docx");
+    let docx_human = stdout_ok(&["--format", "human", "extract", docx.to_str().unwrap()]);
+    assert!(docx_human.contains("paragraph:"), "{docx_human}");
+
+    let pptx = corpus().join("deck.pptx");
+    let pptx_human = stdout_ok(&["--format", "human", "extract", pptx.to_str().unwrap()]);
+    assert!(pptx_human.contains("slide:"), "{pptx_human}");
+
+    let status_human = stdout_ok(&["--root", root, "--format", "human", "status"]);
+    let status_text = stdout_ok(&["--root", root, "--format", "text", "status"]);
+    let status_md = stdout_ok(&["--root", root, "--format", "md", "status"]);
+    assert_ne!(status_human, status_text);
+    assert_ne!(status_human, status_md);
+    assert_ne!(status_text, status_md);
+    assert!(status_human.contains("document"), "{status_human}");
+    assert!(!status_human.trim_start().starts_with('{'));
+    assert!(status_text.contains("documents\t"), "{status_text}");
+    assert!(status_md.contains("# Status"), "{status_md}");
+
+    let formats_human = stdout_ok(&["formats", "--format", "human"]);
+    let formats_text = stdout_ok(&["formats", "--format", "text"]);
+    let formats_md = stdout_ok(&["formats", "--format", "md"]);
+    assert_ne!(formats_human, formats_text);
+    assert_ne!(formats_human, formats_md);
+    assert_ne!(formats_text, formats_md);
+    assert!(formats_human.contains("markdown"), "{formats_human}");
+    assert!(formats_human.contains(".md"), "{formats_human}");
+    assert!(!formats_human.trim_start().starts_with('{'));
+    assert!(
+        formats_text
+            .lines()
+            .any(|line| line.starts_with("format\tmarkdown\t")),
+        "{formats_text}"
+    );
+    assert!(
+        formats_text
+            .lines()
+            .any(|line| line.starts_with("ignore\tsecret\t.env")),
+        "{formats_text}"
+    );
+    assert!(formats_md.contains("# Formats"), "{formats_md}");
+    assert!(formats_md.contains("| markdown |"), "{formats_md}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

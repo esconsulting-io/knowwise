@@ -1,6 +1,7 @@
 //! KnowWise command line. Every command calls `knowwise_core` and nothing private.
 
 mod mcp;
+mod output;
 
 use clap::{ArgAction, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
@@ -15,6 +16,9 @@ use std::process::ExitCode;
 #[derive(Parser)]
 #[command(name = "knowwise", version, about = "Index a folder and search it")]
 struct Cli {
+    /// Output format: `human` (terminal layout), `text` (one tab-separated record per line),
+    /// `md` (Markdown), `json` (one JSON document), or `jsonl` (one JSON value per line;
+    /// search prints one hit per line).
     #[arg(long, global = true, value_enum, env = "KNOWWISE_FORMAT")]
     format: Option<OutFormat>,
     #[arg(long, global = true, env = "KNOWWISE_INDEX_DIR")]
@@ -136,6 +140,8 @@ enum Command {
     /// Extract one file.
     Extract {
         path: PathBuf,
+        /// Format for this file, overriding the global `--format`.
+        /// `md` is Markdown, `text` is the plain text of each block, and `human` prefixes each block with its locator.
         #[arg(long, value_enum)]
         format: Option<OutFormat>,
         #[arg(long)]
@@ -294,7 +300,7 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             let cancel = install_cancel();
             opts.cancel = cancel;
             let report = index.update(&opts)?;
-            emit(&report, format);
+            output::emit_update(&report, format);
             if strict && report.files_failed > 0 {
                 Ok(6)
             } else {
@@ -361,17 +367,7 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             }
             request.cancel = install_cancel();
             let response = index.search(&request)?;
-            if format == OutFormat::Jsonl {
-                // One hit per line, for streaming consumers.
-                for hit in &response.hits {
-                    println!(
-                        "{}",
-                        serde_json::to_string(hit).unwrap_or_else(|_| "{}".into())
-                    );
-                }
-            } else {
-                emit(&response, format);
-            }
+            output::emit_search(&response, format);
             if response.hits.is_empty() {
                 Ok(1)
             } else {
@@ -382,10 +378,7 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
             let cat_ref = CatRef::parse(&reference)?;
             let result = index.cat(&cat_ref, context)?;
-            match format {
-                OutFormat::Json | OutFormat::Jsonl => emit(&result, format),
-                _ => println!("{}", result.markdown),
-            }
+            output::emit_cat(&result, format);
             Ok(0)
         }
         Command::Extract {
@@ -401,21 +394,13 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             }
             let document = knowwise_core::extract(&path, &opts)?;
             let format = extract_format.unwrap_or(format);
-            match format {
-                OutFormat::Text => {
-                    for block in &document.blocks {
-                        println!("{}", block.text);
-                    }
-                }
-                OutFormat::Json | OutFormat::Jsonl => emit(&document, format),
-                _ => print!("{}", knowwise_core::to_markdown(&document)),
-            }
+            output::emit_document(&path, &document, format);
             Ok(0)
         }
         Command::Status => {
             let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
             let report = index.status()?;
-            emit(&report, format);
+            output::emit_status(&report, format);
             Ok(0)
         }
         Command::Clean { yes } => {
@@ -438,7 +423,7 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
         }
         Command::Formats => {
             let report = FormatRegistry::default().report();
-            emit(&report, format);
+            output::emit_formats(&report, format);
             Ok(0)
         }
         Command::Version => {
@@ -497,40 +482,6 @@ fn desired_format(flag: Option<OutFormat>) -> OutFormat {
     } else {
         OutFormat::Json
     }
-}
-
-fn emit<T: serde::Serialize>(value: &T, format: OutFormat) {
-    match format {
-        OutFormat::Json | OutFormat::Jsonl => {
-            println!(
-                "{}",
-                serde_json::to_string(value).unwrap_or_else(|_| "{}".into())
-            );
-        }
-        OutFormat::Human | OutFormat::Md | OutFormat::Text => {
-            if let Ok(json) = serde_json::to_value(value) {
-                print_human(&json);
-            }
-        }
-    }
-}
-
-fn print_human(json: &serde_json::Value) {
-    if let Some(hits) = json.get("hits").and_then(|v| v.as_array()) {
-        if hits.is_empty() {
-            eprintln!("no hits");
-            return;
-        }
-        for hit in hits {
-            let path = hit.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let score = hit.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let snippet = hit.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
-            println!("{score:.3}\t{path}");
-            println!("  {snippet}");
-        }
-        return;
-    }
-    println!("{}", serde_json::to_string_pretty(json).unwrap_or_default());
 }
 
 fn emit_error(err: &knowwise_core::Error, format: OutFormat) {

@@ -107,9 +107,10 @@ enum Command {
     },
     /// Keyword search. Punctuation is ignored. There is no query syntax.
     ///
-    /// With no keywords, or a single `-`, the query is read from stdin.
+    /// Pass `-` as the only keyword to read one query from stdin. With no
+    /// keywords, stdin is not read.
     Search {
-        /// Keywords. Omit them, or pass `-`, to read the query from stdin.
+        /// Keywords. Pass `-` alone to read the query from stdin.
         query: Vec<String>,
         #[arg(long, default_value_t = 10)]
         limit: usize,
@@ -374,7 +375,7 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             }
             request.cancel = install_cancel();
             let response = index.search(&request)?;
-            output::emit_search(&response, format);
+            output::emit_search(&response, offset, format);
             if response.hits.is_empty() {
                 Ok(1)
             } else {
@@ -388,13 +389,13 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
                 .map(|reference| CatRef::parse(reference))
                 .collect::<knowwise_core::Result<Vec<_>>>()?;
             let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
-            for (i, cat_ref) in parsed.iter().enumerate() {
-                if i > 0 && !matches!(format, OutFormat::Json | OutFormat::Jsonl) {
-                    println!();
-                }
-                let result = index.cat(cat_ref, context)?;
-                output::emit_cat(&result, format);
+            // Resolve every reference before printing, so a later failure
+            // does not leave earlier results on stdout.
+            let mut results = Vec::with_capacity(parsed.len());
+            for cat_ref in &parsed {
+                results.push(index.cat(cat_ref, context)?);
             }
+            output::emit_cats(&results, format);
             Ok(0)
         }
         Command::Extract {
@@ -465,21 +466,17 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
     }
 }
 
-/// Keywords from the arguments, or one query from stdin when the arguments
-/// are absent or a lone `-`. Newlines in the pipe are spaces, same as
-/// `search limitation of liability`. A terminal is a usage error, so this
-/// does not wait for typing.
+/// Keywords from the arguments. A lone `-` reads one query from stdin
+/// (newlines are spaces). No keywords is an empty query: stdin is left
+/// alone, so a shell `while read` loop is not consumed.
 fn search_query(words: Vec<String>) -> knowwise_core::Result<String> {
-    let from_stdin = words.is_empty() || (words.len() == 1 && words[0] == "-");
-    if !from_stdin {
+    if !(words.len() == 1 && words[0] == "-") {
         return Ok(words.join(" "));
     }
-    let raw = read_stdin("pass keywords, or pipe the query on stdin")?;
+    let raw = read_stdin("pipe the query on stdin")?;
     let query = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if query.is_empty() {
-        return Err(knowwise_core::Error::invalid(
-            "pass keywords, or pipe the query on stdin",
-        ));
+        return Err(knowwise_core::Error::invalid("pipe the query on stdin"));
     }
     Ok(query)
 }

@@ -706,6 +706,7 @@ fn human_text_and_md_are_different_formats() {
     assert!(md.contains("## "), "{md}");
     assert!(md.contains("line:"), "{md}");
     assert!(md.contains("**"), "{md}");
+    assert_eq!(human.lines().count(), hits.len() * 2, "{human}");
 
     let hit = &hits[0];
     let hit_id = hit["hit_id"].as_str().unwrap();
@@ -804,12 +805,8 @@ fn search_and_cat_read_stdin_when_the_argument_is_omitted() {
     let dir = small_root("stdin");
     let root = dir.to_str().unwrap();
 
-    // A missing query or reference is a usage error before the index is opened.
-    let missing_search = run(&["--root", root, "--format", "json", "search"]);
-    assert_eq!(missing_search.status.code(), Some(2));
-    let missing_body: serde_json::Value = serde_json::from_slice(&missing_search.stdout).unwrap();
-    assert_eq!(missing_body["error"], "invalid_request");
-    assert!(missing_body["message"].as_str().unwrap().contains("stdin"));
+    // A missing cat reference is a usage error before the index is opened.
+    // A search with no keywords does not read stdin.
     let missing_cat = run(&["--root", root, "--format", "human", "cat"]);
     assert_eq!(missing_cat.status.code(), Some(2));
     assert!(missing_cat.stdout.is_empty());
@@ -827,21 +824,17 @@ fn search_and_cat_read_stdin_when_the_argument_is_omitted() {
         "liability",
         "cap",
     ]);
-    let from_stdin = run_stdin(
+    let args_body: serde_json::Value = serde_json::from_slice(&from_args.stdout).unwrap();
+
+    // No `-`: the pipe is not the query, even when it holds keywords.
+    let ignored = run_stdin(
         &["--root", root, "--format", "json", "search", "--no-refresh"],
         "liability\ncap\n",
     );
-    assert_eq!(
-        from_stdin.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&from_stdin.stderr)
-    );
-    let args_body: serde_json::Value = serde_json::from_slice(&from_args.stdout).unwrap();
-    let stdin_body: serde_json::Value = serde_json::from_slice(&from_stdin.stdout).unwrap();
-    assert_eq!(stdin_body["query"], "liability cap");
-    assert_eq!(stdin_body["hits"], args_body["hits"]);
-    assert_schema("search.v1.json", &stdin_body);
+    assert_eq!(ignored.status.code(), Some(1));
+    let ignored_body: serde_json::Value = serde_json::from_slice(&ignored.stdout).unwrap();
+    assert_eq!(ignored_body["query"], "");
+    assert!(ignored_body["hits"].as_array().unwrap().is_empty());
 
     let dashed = run_stdin(
         &[
@@ -857,7 +850,9 @@ fn search_and_cat_read_stdin_when_the_argument_is_omitted() {
     );
     assert_eq!(dashed.status.code(), Some(0));
     let dashed_body: serde_json::Value = serde_json::from_slice(&dashed.stdout).unwrap();
+    assert_eq!(dashed_body["query"], "liability cap");
     assert_eq!(dashed_body["hits"], args_body["hits"]);
+    assert_schema("search.v1.json", &dashed_body);
 
     // Keywords on the command line win over a pipe.
     let args_win = run_stdin(
@@ -896,5 +891,69 @@ fn search_and_cat_read_stdin_when_the_argument_is_omitted() {
     let text = String::from_utf8_lossy(&cat_lines.stdout);
     assert_eq!(text.matches("liability cap").count(), 2, "{text}");
 
+    let cat_many = run_stdin(
+        &["--root", root, "--format", "json", "cat"],
+        "notes.txt\nnotes.txt#line=1\n",
+    );
+    assert_eq!(cat_many.status.code(), Some(0));
+    let cat_many_body: serde_json::Value = serde_json::from_slice(&cat_many.stdout).unwrap();
+    let cat_many_hits = cat_many_body.as_array().unwrap();
+    assert_eq!(cat_many_hits.len(), 2);
+    for hit in cat_many_hits {
+        assert_schema("cat.v1.json", hit);
+    }
+
+    let cat_failed = run_stdin(
+        &["--root", root, "--format", "human", "cat"],
+        "notes.txt\nmissing.txt\n",
+    );
+    assert_eq!(cat_failed.status.code(), Some(2));
+    assert!(
+        cat_failed.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&cat_failed.stdout)
+    );
+    assert!(String::from_utf8_lossy(&cat_failed.stderr).contains("missing.txt"));
+
+    let cat_failed_json = run_stdin(
+        &["--root", root, "--format", "json", "cat"],
+        "notes.txt\nmissing.txt\n",
+    );
+    assert_eq!(cat_failed_json.status.code(), Some(2));
+    let cat_err: serde_json::Value = serde_json::from_slice(&cat_failed_json.stdout).unwrap();
+    assert_eq!(cat_err["error"], "invalid_request");
+    assert!(!String::from_utf8_lossy(&cat_failed_json.stdout).contains("one hundred"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn markdown_search_count_includes_the_offset() {
+    let dir = small_root("offset");
+    let root = dir.to_str().unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(dir.join(name), "offsetword appears here\n").unwrap();
+    }
+    assert!(run(&["up", root]).status.success());
+    let page = |offset: &str| {
+        stdout_ok(&[
+            "--root",
+            root,
+            "--format",
+            "md",
+            "search",
+            "--no-refresh",
+            "--limit",
+            "1",
+            "--offset",
+            offset,
+            "offsetword",
+        ])
+    };
+    let first = page("0");
+    let second = page("1");
+    assert!(first.contains("1 of 3 hits"), "{first}");
+    assert!(second.contains("2 of 3 hits"), "{second}");
+    assert_ne!(first, second);
     let _ = std::fs::remove_dir_all(&dir);
 }

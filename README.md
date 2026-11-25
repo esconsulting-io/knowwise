@@ -8,14 +8,11 @@ Point it at a folder of PDFs, Word files, slide decks, Markdown, HTML, and plain
 $ knowwise up ./contracts
 $ knowwise search limitation of liability
 8.350   guide.md
-  Liability
-The markdown indemnification cap is forty dollars.
+  Liability The markdown indemnification cap is forty dollars.
 6.858   contract.docx
   Second page limitation of liability.
 4.699   agreement.pdf
-  Master Services Agreement
-Limitation of Liability.
-The aggregate liability cap is one hundred dollars.
+  Master Services Agreement Limitation of Liability. The aggregate liability cap is one hundred dollars.
 ```
 
 The output above is real. It comes from [`fixtures/corpus`](fixtures/corpus), the test folder in this repo.
@@ -110,10 +107,10 @@ knowwise search quarterly revenue forecast
 knowwise search liability --type pdf,docx         # only these formats
 knowwise search liability --path 'contracts/**'   # only these paths
 knowwise search liability --limit 3 --dedupe-docs # top 3, one hit per file
-echo 'quarterly revenue forecast' | knowwise search
+echo 'quarterly revenue forecast' | knowwise search -
 ```
 
-With no keywords, or a single `-`, the query is read from stdin. Newlines are spaces, same as passing the words as arguments. A terminal with no query is a usage error.
+Pass `-` as the only keyword to read one query from stdin. Newlines are spaces, same as passing the words as arguments. With no keywords, search does not read stdin.
 
 To search from somewhere else, use `--root`:
 
@@ -178,7 +175,7 @@ echo 'guide.md#line=3' | knowwise cat
 printf '%s\n' 'agreement.pdf#page=1' 'guide.md#line=3' | knowwise cat
 ```
 
-With no reference, or `-`, `cat` reads one reference per line from stdin. A terminal with no reference is a usage error.
+With no reference, or `-`, `cat` reads one reference per line from stdin. A terminal or an empty pipe is a usage error. Every reference is resolved before anything is printed. `--format json` prints one object for one reference and one JSON array for several. `--format jsonl` prints one object per line.
 
 ### Other commands
 

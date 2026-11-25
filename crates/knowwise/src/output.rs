@@ -14,7 +14,7 @@ use knowwise_core::{
 
 use super::OutFormat;
 
-pub(crate) fn emit_search(response: &SearchResponse, format: OutFormat) {
+pub(crate) fn emit_search(response: &SearchResponse, offset: usize, format: OutFormat) {
     match format {
         OutFormat::Json => emit_json(response),
         OutFormat::Jsonl => {
@@ -27,7 +27,7 @@ pub(crate) fn emit_search(response: &SearchResponse, format: OutFormat) {
         }
         OutFormat::Human => emit_rendered(&search_human(response)),
         OutFormat::Text => emit_rendered(&search_text(response)),
-        OutFormat::Md => emit_rendered(&search_md(response)),
+        OutFormat::Md => emit_rendered(&search_md(response, offset)),
     }
 }
 
@@ -58,12 +58,30 @@ pub(crate) fn emit_formats(report: &FormatsReport, format: OutFormat) {
     }
 }
 
-pub(crate) fn emit_cat(result: &CatResult, format: OutFormat) {
+/// One cat result is a single JSON object. Several results are one JSON
+/// array, so `--format json` stays one document. `jsonl` is one object per line.
+pub(crate) fn emit_cats(results: &[CatResult], format: OutFormat) {
     match format {
-        OutFormat::Json | OutFormat::Jsonl => emit_json(result),
-        OutFormat::Human => emit_rendered(&cat_human(result)),
-        OutFormat::Text => emit_rendered(cat_body(&result.markdown)),
-        OutFormat::Md => emit_rendered(&cat_md(result)),
+        OutFormat::Json if results.len() == 1 => emit_json(&results[0]),
+        OutFormat::Json => emit_json(&results),
+        OutFormat::Jsonl => {
+            for result in results {
+                emit_json(result);
+            }
+        }
+        OutFormat::Human | OutFormat::Text | OutFormat::Md => {
+            for (i, result) in results.iter().enumerate() {
+                if i > 0 {
+                    println!();
+                }
+                let text = match format {
+                    OutFormat::Text => cat_body(&result.markdown).to_string(),
+                    OutFormat::Md => cat_md(result),
+                    OutFormat::Human | OutFormat::Json | OutFormat::Jsonl => cat_human(result),
+                };
+                emit_rendered(&text);
+            }
+        }
     }
 }
 
@@ -96,8 +114,10 @@ fn emit_rendered(text: &str) {
 fn search_human(response: &SearchResponse) -> String {
     let mut out = String::new();
     for hit in &response.hits {
-        let _ = writeln!(out, "{:.3}\t{}", hit.score, hit.path);
-        let _ = writeln!(out, "  {}", hit.snippet);
+        // One score line and one snippet line. Tabs and breaks in the
+        // path or snippet would add a third line or an extra column.
+        let _ = writeln!(out, "{:.3}\t{}", hit.score, one_line(&hit.path));
+        let _ = writeln!(out, "  {}", one_line(&hit.snippet));
     }
     out
 }
@@ -118,7 +138,7 @@ fn search_text(response: &SearchResponse) -> String {
     out
 }
 
-fn search_md(response: &SearchResponse) -> String {
+fn search_md(response: &SearchResponse, offset: usize) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# Search");
     let _ = writeln!(out);
@@ -126,7 +146,7 @@ fn search_md(response: &SearchResponse) -> String {
         out,
         "{} · {} · {}",
         one_line(&response.query),
-        hit_count(response),
+        hit_count(response, offset),
         ms(response.took_ms)
     );
     if response.stale == Some(true) {
@@ -161,15 +181,30 @@ fn search_md(response: &SearchResponse) -> String {
     out
 }
 
-fn hit_count(response: &SearchResponse) -> String {
+fn hit_count(response: &SearchResponse, offset: usize) -> String {
     let shown = response.hits.len() as u64;
     let total = response.total_hits;
-    if total > shown {
-        format!("{shown} of {total} hits")
-    } else if total == 1 {
-        "1 hit".to_string()
+    let start = offset as u64;
+    if shown == 0 {
+        return if total == 0 {
+            "0 hits".to_string()
+        } else {
+            format!("0 of {total} hits")
+        };
+    }
+    if offset == 0 && shown == total {
+        return if total == 1 {
+            "1 hit".to_string()
+        } else {
+            format!("{total} hits")
+        };
+    }
+    let first = start + 1;
+    let last = start + shown;
+    if first == last {
+        format!("{first} of {total} hits")
     } else {
-        format!("{total} hits")
+        format!("{first}-{last} of {total} hits")
     }
 }
 
@@ -653,11 +688,12 @@ fn locator_text(locator: &Locator) -> String {
         } => with_heading(line_span(*line_start, *line_end), heading_path),
         Locator::Pdf {
             page,
-            page_label,
             line_start,
             line_end,
+            ..
         } => {
-            let page = page_label.clone().unwrap_or_else(|| page.to_string());
+            // `page` is the number `cat` accepts as `#page=N`. A printed
+            // label such as `iv` is not a substitute for that number.
             format!("page:{page} {}", line_span(*line_start, *line_end))
         }
         Locator::Docx {

@@ -142,6 +142,10 @@ def chat(token: str, model: str, question: str, passages: list[str]) -> tuple[di
         "model": model,
         "temperature": 0,
         "max_tokens": 900,
+        # GLM 5.3 Flash reasons by default and cannot turn reasoning off.
+        # The default effort spends the whole max_tokens budget thinking, and
+        # the reply then has no SPAN lines. Low effort keeps the answer budget.
+        "reasoning": {"effort": "low"},
         "usage": {"include": True},
         "messages": [
             {"role": "system", "content": SYSTEM},

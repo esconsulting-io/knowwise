@@ -41,13 +41,9 @@ struct Piece {
     source_index: u32,
 }
 
-pub fn chunk_document(blocks: &[Block], doc_title: &str) -> (String, Vec<ChunkDraft>) {
-    chunk_document_with(blocks, doc_title, 0)
-}
-
-/// Like [`chunk_document`], and when `page_overlap_tokens` is greater than
-/// zero, also indexes a stitch of the end of each PDF page with the start of
-/// the next page. Existing per-page chunks are unchanged. `0` is the default.
+/// Pack blocks into chunks. When `page_overlap_tokens` is greater than zero,
+/// also indexes a stitch of the end of each PDF page with the start of the
+/// next page. Existing per-page chunks are unchanged. `0` is the default.
 pub fn chunk_document_with(
     blocks: &[Block],
     doc_title: &str,
@@ -103,8 +99,14 @@ pub fn chunk_document_with(
         ));
     }
     if page_overlap_tokens > 0 {
-        let side = page_overlap_tokens.min(CHUNK_MAX_TOKENS / 2).max(1);
-        let extra = page_boundary_chunks(&pieces, &line_of_piece, doc_title, side, chunks.len() as u32);
+        let side = page_overlap_tokens.clamp(1, CHUNK_MAX_TOKENS / 2);
+        let extra = page_boundary_chunks(
+            &pieces,
+            &line_of_piece,
+            doc_title,
+            side,
+            chunks.len() as u32,
+        );
         chunks.extend(extra);
     }
     (extracted, chunks)
@@ -201,7 +203,13 @@ fn page_boundary_chunks(
     out
 }
 
-fn consider_edge(pieces: &[Piece], i: usize, chosen: &mut Vec<usize>, tokens: &mut u32, budget: u32) -> bool {
+fn consider_edge(
+    pieces: &[Piece],
+    i: usize,
+    chosen: &mut Vec<usize>,
+    tokens: &mut u32,
+    budget: u32,
+) -> bool {
     let t = token_count(&pieces[i].text).max(1);
     if (!chosen.is_empty() && *tokens + t > budget) || (chosen.is_empty() && t > budget) {
         return false;
@@ -608,7 +616,7 @@ mod tests {
             para("also short", 2, "a"),
             para("other section", 3, "b"),
         ];
-        let (_text, chunks) = chunk_document(&blocks, "title");
+        let (_text, chunks) = chunk_document_with(&blocks, "title", 0);
         assert!(chunks.len() >= 2);
         assert_eq!(chunks[0].text_line_start, 1);
         assert!(chunks[0].text.contains("short"));
@@ -638,7 +646,7 @@ mod tests {
             pdf_line("epsilon zeta", 2, 1),
             pdf_line("eta theta", 2, 2),
         ];
-        let (_text, plain) = chunk_document(&blocks, "title");
+        let (_text, plain) = chunk_document_with(&blocks, "title", 0);
         let (_text, overlapped) = chunk_document_with(&blocks, "title", 2);
         assert_eq!(plain.len() + 1, overlapped.len());
         let stitch = overlapped.last().expect("boundary chunk");

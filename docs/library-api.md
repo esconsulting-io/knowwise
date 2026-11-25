@@ -1,8 +1,10 @@
-# knowwise-core 0.3
+# knowwise-core 0.4
 
 This is the public API. The CLI and the MCP server use these entry points and nothing else. cargo-semver-checks compares it with `main`.
 
-0.3 is a breaking release for embedders:
+0.4 adds `UpdateOptions.page_overlap_tokens` (tokens kept from each side of a PDF page break and indexed as an extra chunk; `0` keeps every chunk inside one page). Option structs stay exhaustive, so that field is a breaking addition and the version moved from 0.3.
+
+0.3 was a breaking release for embedders:
 
 - Output types (`SearchResponse`, `Hit`, `UpdateReport`, `StatusReport`, `RefreshInfo`, `FreshnessReport`, `CatResult`, `FileOutcome`, `TypeCount`, `LineRange`, `FormatInfo`, `IgnoreLists`, `ProgressEvent`, `FormatsReport`, `FormatRow`, `IgnoreReport`) and the request enums (`IndexLocation`, `LockFailure`, `RefreshMode`, `SnippetMode`, `CatRef`, `LocatorSpec`) are `#[non_exhaustive]`, so fields and variants can be added in minor releases. Read their fields; do not build them with struct literals, and give `match` a wildcard arm.
 - Option structs (`UpdateOptions`, `SearchRequest`, `IndexOptions`, `RefreshOptions`, `ExtractOptions`) stay exhaustive so `..Default::default()` keeps working. A new field in one of them is a minor-version bump.

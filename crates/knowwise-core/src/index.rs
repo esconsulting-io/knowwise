@@ -1276,7 +1276,8 @@ fn finish_prepared(
     detail: Option<String>,
     page_overlap_tokens: u32,
 ) -> Prepared {
-    let (_text, chunks) = chunk_document_with(&document.blocks, &document.title, page_overlap_tokens);
+    let (_text, chunks) =
+        chunk_document_with(&document.blocks, &document.title, page_overlap_tokens);
     let fields = schema_fields();
     let mut chunk_docs = Vec::new();
     for chunk in &chunks {

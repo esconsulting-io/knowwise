@@ -322,6 +322,17 @@ fn is_email_ext(ext: &str) -> bool {
 
 /// Read an entire file with a hard cap. Errors as resource limit when over the cap.
 #[allow(dead_code)]
+pub fn read_limited(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "too_large",
+        ));
+    }
+    std::fs::read(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,15 +344,4 @@ mod tests {
         assert_eq!(detect_bytes("contract.pdf", bytes), Detected::Pdf);
         assert_eq!(extension(Path::new("Contract.PDF")), "pdf");
     }
-}
-
-pub fn read_limited(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
-    let meta = std::fs::metadata(path)?;
-    if meta.len() > cap {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "too_large",
-        ));
-    }
-    std::fs::read(path)
 }

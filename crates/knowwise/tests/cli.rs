@@ -29,6 +29,23 @@ fn run(args: &[&str]) -> std::process::Output {
     command().args(args).output().unwrap()
 }
 
+fn run_stdin(args: &[&str], stdin: &str) -> std::process::Output {
+    let mut child = command()
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
 fn schema(name: &str) -> serde_json::Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../schemas")
@@ -778,6 +795,106 @@ fn human_text_and_md_are_different_formats() {
     );
     assert!(formats_md.contains("# Formats"), "{formats_md}");
     assert!(formats_md.contains("| markdown |"), "{formats_md}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn search_and_cat_read_stdin_when_the_argument_is_omitted() {
+    let dir = small_root("stdin");
+    let root = dir.to_str().unwrap();
+
+    // A missing query or reference is a usage error before the index is opened.
+    let missing_search = run(&["--root", root, "--format", "json", "search"]);
+    assert_eq!(missing_search.status.code(), Some(2));
+    let missing_body: serde_json::Value = serde_json::from_slice(&missing_search.stdout).unwrap();
+    assert_eq!(missing_body["error"], "invalid_request");
+    assert!(missing_body["message"].as_str().unwrap().contains("stdin"));
+    let missing_cat = run(&["--root", root, "--format", "human", "cat"]);
+    assert_eq!(missing_cat.status.code(), Some(2));
+    assert!(missing_cat.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing_cat.stderr).contains("stdin"));
+
+    assert!(run(&["up", root]).status.success());
+
+    let from_args = run(&[
+        "--root",
+        root,
+        "--format",
+        "json",
+        "search",
+        "--no-refresh",
+        "liability",
+        "cap",
+    ]);
+    let from_stdin = run_stdin(
+        &["--root", root, "--format", "json", "search", "--no-refresh"],
+        "liability\ncap\n",
+    );
+    assert_eq!(
+        from_stdin.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&from_stdin.stderr)
+    );
+    let args_body: serde_json::Value = serde_json::from_slice(&from_args.stdout).unwrap();
+    let stdin_body: serde_json::Value = serde_json::from_slice(&from_stdin.stdout).unwrap();
+    assert_eq!(stdin_body["query"], "liability cap");
+    assert_eq!(stdin_body["hits"], args_body["hits"]);
+    assert_schema("search.v1.json", &stdin_body);
+
+    let dashed = run_stdin(
+        &[
+            "--root",
+            root,
+            "--format",
+            "json",
+            "search",
+            "--no-refresh",
+            "-",
+        ],
+        "  liability   cap  ",
+    );
+    assert_eq!(dashed.status.code(), Some(0));
+    let dashed_body: serde_json::Value = serde_json::from_slice(&dashed.stdout).unwrap();
+    assert_eq!(dashed_body["hits"], args_body["hits"]);
+
+    // Keywords on the command line win over a pipe.
+    let args_win = run_stdin(
+        &[
+            "--root",
+            root,
+            "--format",
+            "json",
+            "search",
+            "--no-refresh",
+            "zzzznotfound",
+        ],
+        "liability",
+    );
+    assert_eq!(args_win.status.code(), Some(1));
+
+    let cat_stdin = run_stdin(&["--root", root, "--format", "json", "cat"], "notes.txt\n");
+    assert_eq!(cat_stdin.status.code(), Some(0));
+    let cat_body: serde_json::Value = serde_json::from_slice(&cat_stdin.stdout).unwrap();
+    assert_schema("cat.v1.json", &cat_body);
+    assert!(cat_body["markdown"]
+        .as_str()
+        .unwrap()
+        .contains("liability cap"));
+
+    let cat_lines = run_stdin(
+        &["--root", root, "--format", "text", "cat", "-"],
+        "\nnotes.txt\nnotes.txt#line=1\n",
+    );
+    assert_eq!(
+        cat_lines.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&cat_lines.stderr)
+    );
+    let text = String::from_utf8_lossy(&cat_lines.stdout);
+    assert_eq!(text.matches("liability cap").count(), 2, "{text}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

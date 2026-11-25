@@ -9,7 +9,7 @@ use knowwise_core::{
     parse_duration, parse_include, parse_types, CatRef, ExtractOptions, FormatRegistry, Index,
     IndexLocation, RefreshMode, SearchRequest, SnippetMode, UpdateOptions, ERROR_SCHEMA,
 };
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -106,7 +106,10 @@ enum Command {
         lock_timeout: Option<String>,
     },
     /// Keyword search. Punctuation is ignored. There is no query syntax.
+    ///
+    /// With no keywords, or a single `-`, the query is read from stdin.
     Search {
+        /// Keywords. Omit them, or pass `-`, to read the query from stdin.
         query: Vec<String>,
         #[arg(long, default_value_t = 10)]
         limit: usize,
@@ -132,8 +135,11 @@ enum Command {
         explain: bool,
     },
     /// Print indexed text for a hit id or `path#page=N`.
+    ///
+    /// With no reference, or `-`, read one reference per line from stdin.
     Cat {
-        reference: String,
+        /// Hit id (`h_<hex>:<n>`) or `path#page=N`. Reads stdin when omitted or `-`.
+        reference: Option<String>,
         #[arg(long, default_value_t = 0)]
         context: u32,
     },
@@ -328,8 +334,9 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
                     "--limit must be between 1 and 1000",
                 ));
             }
+            let query = search_query(query)?;
             let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
-            let mut request = SearchRequest::new(query.join(" "));
+            let mut request = SearchRequest::new(query);
             request.limit = limit;
             request.offset = offset;
             request.path_globs = path;
@@ -375,10 +382,19 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             }
         }
         Command::Cat { reference, context } => {
+            let references = cat_references(reference)?;
+            let parsed = references
+                .iter()
+                .map(|reference| CatRef::parse(reference))
+                .collect::<knowwise_core::Result<Vec<_>>>()?;
             let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
-            let cat_ref = CatRef::parse(&reference)?;
-            let result = index.cat(&cat_ref, context)?;
-            output::emit_cat(&result, format);
+            for (i, cat_ref) in parsed.iter().enumerate() {
+                if i > 0 && !matches!(format, OutFormat::Json | OutFormat::Jsonl) {
+                    println!();
+                }
+                let result = index.cat(cat_ref, context)?;
+                output::emit_cat(&result, format);
+            }
             Ok(0)
         }
         Command::Extract {
@@ -446,6 +462,60 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             clap_complete::generate(shell, &mut cmd, "knowwise", &mut std::io::stdout());
             Ok(0)
         }
+    }
+}
+
+/// Keywords from the arguments, or one query from stdin when the arguments
+/// are absent or a lone `-`. Newlines in the pipe are spaces, same as
+/// `search limitation of liability`. A terminal is a usage error, so this
+/// does not wait for typing.
+fn search_query(words: Vec<String>) -> knowwise_core::Result<String> {
+    let from_stdin = words.is_empty() || (words.len() == 1 && words[0] == "-");
+    if !from_stdin {
+        return Ok(words.join(" "));
+    }
+    let raw = read_stdin("pass keywords, or pipe the query on stdin")?;
+    let query = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if query.is_empty() {
+        return Err(knowwise_core::Error::invalid(
+            "pass keywords, or pipe the query on stdin",
+        ));
+    }
+    Ok(query)
+}
+
+/// One reference from the argument, or one reference per non-empty line
+/// from stdin when the argument is absent or `-`.
+fn cat_references(reference: Option<String>) -> knowwise_core::Result<Vec<String>> {
+    if let Some(reference) = reference.filter(|reference| reference != "-") {
+        return Ok(vec![reference]);
+    }
+    let raw = read_stdin("pass a hit id or path, or pipe one reference per line on stdin")?;
+    let references: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    if references.is_empty() {
+        return Err(knowwise_core::Error::invalid(
+            "pass a hit id or path, or pipe one reference per line on stdin",
+        ));
+    }
+    Ok(references)
+}
+
+fn read_stdin(missing: &str) -> knowwise_core::Result<String> {
+    if std::io::stdin().is_terminal() {
+        return Err(knowwise_core::Error::invalid(missing));
+    }
+    let mut raw = String::new();
+    match std::io::stdin().read_to_string(&mut raw) {
+        Ok(_) => Ok(raw),
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            Err(knowwise_core::Error::invalid("stdin is not valid UTF-8"))
+        }
+        Err(err) => Err(err.into()),
     }
 }
 

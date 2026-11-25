@@ -110,7 +110,10 @@ knowwise search quarterly revenue forecast
 knowwise search liability --type pdf,docx         # only these formats
 knowwise search liability --path 'contracts/**'   # only these paths
 knowwise search liability --limit 3 --dedupe-docs # top 3, one hit per file
+echo 'quarterly revenue forecast' | knowwise search
 ```
+
+With no keywords, or a single `-`, the query is read from stdin. Newlines are spaces, same as passing the words as arguments. A terminal with no query is a usage error.
 
 To search from somewhere else, use `--root`:
 
@@ -171,7 +174,11 @@ knowwise cat agreement.pdf#page=1      # a PDF page
 knowwise cat contract.docx#paragraph=3
 knowwise cat deck.pptx#slide=2
 knowwise cat guide.md#line=10
+echo 'guide.md#line=3' | knowwise cat
+printf '%s\n' 'agreement.pdf#page=1' 'guide.md#line=3' | knowwise cat
 ```
+
+With no reference, or `-`, `cat` reads one reference per line from stdin. A terminal with no reference is a usage error.
 
 ### Other commands
 

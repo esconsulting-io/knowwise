@@ -103,7 +103,7 @@ const FORMATS: &[FormatInfo] = &[
         fidelity: "text-layer",
         status: "supported",
         reason_if_skipped: None,
-        notes: "pdf_oxide, pure-Rust default features. No OCR. Scanned pages are reported as no_text_layer.",
+        notes: "pdf_oxide, pure-Rust default features. No OCR. Scanned pages are reported as no_text_layer. The extension match is case-insensitive (.PDF and .pdf); a PDF is recognized by the %PDF- header.",
     },
     FormatInfo {
         id: "doc",

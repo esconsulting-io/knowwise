@@ -8,7 +8,7 @@ use pdf_oxide::layout::TextSpan;
 use pdf_oxide::{PdfDocument, ReadingOrder};
 
 use crate::model::{Block, BlockKind, DocType, Document, Locator, ReasonCode};
-use crate::normalize::normalize_text;
+use crate::normalize::{join_hyphen_break, normalize_text};
 
 use super::Extraction;
 
@@ -101,7 +101,32 @@ pub fn extract_pdf(path: &Path) -> Extraction {
             });
         }
     }
+    join_across_page_breaks(&mut out.blocks);
     Extraction::ok(out)
+}
+
+/// A hyphen that ends the last line of a page is continued on the next page.
+/// The joined line stays on the earlier page. `0` page overlap is unchanged
+/// apart from this one line of text.
+fn join_across_page_breaks(blocks: &mut Vec<Block>) {
+    let mut i = 0;
+    while i + 1 < blocks.len() {
+        let left = page_no(&blocks[i]);
+        let right = page_no(&blocks[i + 1]);
+        let boundary = matches!((left, right), (Some(a), Some(b)) if b == a.saturating_add(1));
+        if boundary {
+            if let Some(joined) = join_hyphen_break(&blocks[i].text, &blocks[i + 1].text) {
+                blocks[i].text = joined;
+                blocks.remove(i + 1);
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn page_no(block: &Block) -> Option<u32> {
+    block.container.strip_prefix("page:")?.parse().ok()
 }
 
 fn lines_from_spans(spans: Vec<TextSpan>) -> Vec<String> {
@@ -162,5 +187,64 @@ fn lines_from_spans(spans: Vec<TextSpan>) -> Vec<String> {
             lines.push(normalize_text(current.trim()));
         }
     }
-    lines.into_iter().filter(|s| !s.is_empty()).collect()
+    join_column_hyphens(lines)
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// A column is read top to bottom, so a hyphen at the end of one visual line
+/// continues on the next line of that same column.
+fn join_column_hyphens(lines: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut pending: Option<String> = None;
+    for line in lines {
+        if let Some(prev) = pending.take() {
+            if let Some(joined) = join_hyphen_break(&prev, &line) {
+                pending = Some(joined);
+                continue;
+            }
+            out.push(prev);
+        }
+        pending = Some(line);
+    }
+    if let Some(prev) = pending {
+        out.push(prev);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{BlockKind, Locator};
+
+    fn line(text: &str, page: u32) -> Block {
+        Block {
+            text: text.into(),
+            locator: Locator::Pdf {
+                page,
+                page_label: None,
+                line_start: 1,
+                line_end: 1,
+            },
+            heading_path: Vec::new(),
+            kind: BlockKind::Paragraph,
+            container: format!("page:{page}"),
+        }
+    }
+
+    #[test]
+    fn hyphen_at_a_page_break_joins_onto_the_earlier_page() {
+        let mut blocks = vec![
+            line("The non-", 1),
+            line("breaching party shall", 2),
+            line("continue.", 2),
+        ];
+        join_across_page_breaks(&mut blocks);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].text, "The non-breaching party shall");
+        assert_eq!(blocks[0].container, "page:1");
+        assert_eq!(blocks[1].text, "continue.");
+    }
 }

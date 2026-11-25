@@ -28,7 +28,8 @@ to the whole chunk (no window) is reported separately as strict_chunk_jaccard.
 
 Also reported, and not the primary number:
 - gold-word coverage: at least half of the gold word-set occurs somewhere in
-  the top-k chunks (a span can be split across pages; chunks do not cross pages)
+  the top-k chunks. Default chunks stay inside one page. `--page-overlap N`
+  also indexes a stitch of N tokens from each side of a page break.
 - strict chunk Jaccard, plus the evaluate.py "Parties" exception (raw gold
   string is a substring of the chunk)
 """
@@ -42,6 +43,7 @@ import shutil
 import subprocess
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 IOU_THRESH = 0.5
@@ -129,7 +131,48 @@ def query_from_question(question: str) -> tuple[str, str]:
     marker = "Details:"
     details = rest.split(marker, 1)[1].strip() if marker in rest else ""
     query = f"{category} {details}".strip()
+    extra = QUERY_EXPANSIONS.get(category)
+    if extra:
+        query = f"{query} {extra}"
     return category, " ".join(query.split())
+
+
+# Extra terms for categories whose name is legal jargon the clause often does
+# not repeat. Appended to the category-plus-details query. Other categories
+# are unchanged.
+QUERY_EXPANSIONS = {
+    "Affiliate License-Licensor": "affiliate licensor subsidiary parent company sublicense intellectual property owned by its affiliates",
+    "Affiliate License-Licensee": "affiliate licensee sublicensee subsidiary parent affiliates of licensee",
+    "Ip Ownership Assignment": "hereby assigns assignor assignee shall be the property of sole owner intellectual property",
+    "Joint Ip Ownership": "jointly owned joint ownership shared ownership co-own",
+    "Covenant Not To Sue": "covenant not to sue agrees not to sue non-assert no challenge validity of patents",
+    "Most Favored Nation": "most favored nation more favorable terms no less favorable",
+    "Non-Compete": "non-compete noncompete shall not compete competing business",
+    "Exclusivity": "exclusive exclusively sole supplier exclusive right",
+    "Liquidated Damages": "liquidated damages termination fee early termination fee",
+    "Revenue/Profit Sharing": "revenue share profit share royalty percentage of net sales",
+    "Rofr/Rofo/Rofn": "right of first refusal right of first offer right of first negotiation",
+    "Change Of Control": "change of control change in control merger acquisition",
+    "Anti-Assignment": "assignment assign consent to assignment",
+    "Non-Transferable License": "non-transferable nontransferable may not assign the license",
+    "Irrevocable Or Perpetual License": "irrevocable perpetual in perpetuity",
+    "Unlimited/All-You-Can-Eat-License": "unlimited use enterprise license all you can eat",
+    "Source Code Escrow": "source code escrow deposit release of source code",
+    "Post-Termination Services": "post-termination transition assistance wind-down last time buy",
+    "Uncapped Liability": "unlimited liability liability shall not be limited uncapped",
+    "Cap On Liability": "limitation of liability aggregate liability shall not exceed cap",
+    "Third Party Beneficiary": "third party beneficiary third-party beneficiary",
+    "Competitive Restriction Exception": "exception carve-out carveout notwithstanding the non-compete",
+    "No-Solicit Of Customers": "non-solicit nonsolicit solicit customers",
+    "No-Solicit Of Employees": "non-solicit employees shall not solicit or hire",
+    "Termination For Convenience": "terminate for convenience without cause termination without cause",
+    "Volume Restriction": "volume threshold excess use fee",
+    "Price Restrictions": "most favored price shall not increase prices",
+    "Minimum Commitment": "minimum purchase minimum commitment take or pay",
+    "Warranty Duration": "warranty period warranty shall survive",
+    "Audit Rights": "audit books and records right to audit",
+    "Insurance": "insurance maintain insurance certificate of insurance",
+}
 
 
 def load_contracts(test_json: Path) -> list[dict]:
@@ -154,7 +197,29 @@ def run_kw(binary: str, args: list[str], timeout: int) -> subprocess.CompletedPr
     )
 
 
-def prepare_corpus(contracts: list[dict], pdfs: dict[str, Path], corpus: Path) -> tuple[list[dict], list[str]]:
+def resolve_pdf(title: str, pdfs: dict[str, Path]) -> tuple[Path | None, str]:
+    """Match a contract title to a PDF. `.pdf` and `.PDF` share one stem key.
+
+    Exact stem match wins. Otherwise a single stem that continues the title
+    after `_`, `-`, or space (the Harpoon development agreement is stored as
+    `...Development Agreement_Option Agreement`).
+    """
+    key = title.strip().lower()
+    exact = pdfs.get(key)
+    if exact is not None:
+        return exact, "exact"
+    hits: list[Path] = []
+    for stem, path in pdfs.items():
+        if stem.startswith(key) and len(stem) > len(key) and stem[len(key)] in " _-":
+            hits.append(path)
+        elif key.startswith(stem) and len(key) > len(stem) and key[len(stem)] in " _-":
+            hits.append(path)
+    if len(hits) == 1:
+        return hits[0], "fuzzy"
+    return None, "missing"
+
+
+def prepare_corpus(contracts: list[dict], pdfs: dict[str, Path], corpus: Path) -> tuple[list[dict], list[str], list[dict]]:
     if corpus.exists():
         for child in corpus.iterdir():
             if child.is_symlink() or child.is_file():
@@ -162,9 +227,10 @@ def prepare_corpus(contracts: list[dict], pdfs: dict[str, Path], corpus: Path) -
     corpus.mkdir(parents=True, exist_ok=True)
     kept: list[dict] = []
     missing: list[str] = []
+    fuzzy: list[dict] = []
     for contract in contracts:
         title = contract["title"].strip()
-        src = pdfs.get(title.lower())
+        src, kind = resolve_pdf(title, pdfs)
         if src is None:
             missing.append(contract["title"])
             continue
@@ -175,15 +241,17 @@ def prepare_corpus(contracts: list[dict], pdfs: dict[str, Path], corpus: Path) -
             os.link(src, dest)
         except OSError:
             dest.write_bytes(src.read_bytes())
-        kept.append({**contract, "_pdf": src.name, "_title": title})
-    return kept, missing
+        if kind == "fuzzy":
+            fuzzy.append({"title": contract["title"], "pdf": src.name})
+        kept.append({**contract, "_pdf": src.name, "_title": title, "_match": kind})
+    return kept, missing, fuzzy
 
 
-def index_corpus(binary: str, corpus: Path, timeout_per_file: str) -> dict:
+def index_corpus(binary: str, corpus: Path, timeout_per_file: str, page_overlap: int) -> dict:
     started = time.time()
     proc = run_kw(
         binary,
-        ["up", str(corpus), "--timeout-per-file", timeout_per_file],
+        ["up", str(corpus), "--timeout-per-file", timeout_per_file, "--page-overlap", str(page_overlap)],
         timeout=7200,
     )
     elapsed = time.time() - started
@@ -292,13 +360,52 @@ def questions_of(contract: dict) -> list[dict]:
     return rows
 
 
-def evaluate(binary: str, corpus: Path, contracts: list[dict], limit: int) -> dict:
+def score_question(binary: str, corpus: Path, pdf_name: str, exact_file: bool, qa: dict, limit: int) -> dict:
+    category, query = query_from_question(qa["question"])
+    if not category:
+        category = qa["id"].split("__", 1)[-1]
+    answers = [a["text"] for a in (qa.get("answers") or []) if a.get("text")]
+    if not answers:
+        return {"kind": "unanswerable"}
+    hits, err = search(binary, corpus, pdf_name, query, limit)
+    parties = "Parties" in category
+    prepared = []
+    for hit in hits:
+        text = hit.get("snippet") or ""
+        tokens = words(text)
+        prepared.append((text, tokens, set(tokens)))
+    scored = [score_span(span, prepared, parties) for span in answers]
+    per_k = {k: [aggregate(rows, k, parties) for rows in scored] for k in KS}
+    top = per_k[5]
+    best = max(r["window"] for r in top)
+    return {
+        "kind": "answerable",
+        "error": f"{qa['id']}: {err}" if err else None,
+        "exact": exact_file,
+        "category": category,
+        "n_spans": len(answers),
+        "per_k": per_k,
+        "sample": {
+            "id": qa["id"],
+            "query": query,
+            "gold": answers[0][:240],
+            "best_window_jaccard_at_5": round(best, 3),
+            "top_path": hits[0]["path"] if hits else None,
+            "top_page": (hits[0].get("locator") or {}).get("page") if hits else None,
+            "top_snippet": (hits[0].get("snippet") or "")[:240] if hits else "",
+            "hit": any(r["window_hit"] for r in top),
+        },
+    }
+
+
+def evaluate(binary: str, corpus: Path, contracts: list[dict], limit: int, workers: int = 8) -> dict:
     errors: list[str] = []
     n_questions = 0
     n_answerable = 0
     n_unanswerable = 0
     n_spans = 0
-    # counts of spans found, keyed by metric then k
+    n_spans_exact = 0
+    found_exact: Counter = Counter()
     found = {
         "window": Counter(),
         "strict": Counter(),
@@ -315,84 +422,76 @@ def evaluate(binary: str, corpus: Path, contracts: list[dict], limit: int) -> di
     examples_miss: list[dict] = []
     per_cat: dict[str, Counter] = {}
     started = time.time()
-    done = 0
-    total_q = sum(len(questions_of(c)) for c in contracts)
-
+    jobs = []
     for contract in contracts:
         pdf_name = contract["_pdf"]
+        exact_file = contract.get("_match", "exact") == "exact"
         for qa in questions_of(contract):
+            jobs.append((pdf_name, exact_file, qa))
+    total_q = len(jobs)
+
+    def run(job):
+        pdf_name, exact_file, qa = job
+        return score_question(binary, corpus, pdf_name, exact_file, qa, limit)
+
+    done = 0
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futures = [pool.submit(run, job) for job in jobs]
+        for fut in as_completed(futures):
             done += 1
             n_questions += 1
-            category, query = query_from_question(qa["question"])
-            if not category:
-                category = qa["id"].split("__", 1)[-1]
-            answers = [a["text"] for a in (qa.get("answers") or []) if a.get("text")]
-            if not answers:
+            row = fut.result()
+            if row["kind"] == "unanswerable":
                 n_unanswerable += 1
-                continue
-            n_answerable += 1
-            hits, err = search(binary, corpus, pdf_name, query, limit)
-            if err:
-                errors.append(f"{qa['id']}: {err}")
-                hits = []
-            parties = "Parties" in category
-            prepared = []
-            for hit in hits:
-                text = hit.get("snippet") or ""
-                tokens = words(text)
-                prepared.append((text, tokens, set(tokens)))
-            scored = [score_span(span, prepared, parties) for span in answers]
-            per_k = {k: [aggregate(rows, k, parties) for rows in scored] for k in KS}
-            n_spans += len(answers)
-            n_q_answerable_scored += 1
-            cat = per_cat.setdefault(category, Counter())
-            cat["spans"] += len(answers)
-            for k in KS:
-                rows = per_k[k]
-                if any(r["window_hit"] for r in rows):
-                    q_any[k] += 1
-                if all(r["window_hit"] for r in rows):
-                    q_all[k] += 1
-                for row in rows:
-                    if row["window_hit"]:
-                        found["window"][k] += 1
-                    if row["strict_hit"]:
-                        found["strict"][k] += 1
-                    if row["strict_or_parties_sub"]:
-                        found["strict_parties"][k] += 1
-                    if row["coverage_hit"]:
-                        found["coverage"][k] += 1
-                    if row["raw_substring"]:
-                        found["raw_substring"][k] += 1
-                    if row["norm_substring"]:
-                        found["norm_substring"][k] += 1
-                    if row["strict"] > max_strict:
-                        max_strict = row["strict"]
-                if k == 5:
-                    cat["window5"] += sum(1 for r in rows if r["window_hit"])
-            top = per_k[5]
-            best = max(r["window"] for r in top)
-            sample = {
-                "id": qa["id"],
-                "query": query,
-                "gold": answers[0][:240],
-                "best_window_jaccard_at_5": round(best, 3),
-                "top_path": hits[0]["path"] if hits else None,
-                "top_page": (hits[0].get("locator") or {}).get("page") if hits else None,
-                "top_snippet": (hits[0].get("snippet") or "")[:240] if hits else "",
-            }
-            if any(r["window_hit"] for r in top) and len(examples_hit) < 5:
-                examples_hit.append(sample)
-            elif not any(r["window_hit"] for r in top):
-                if len(examples_miss) < 40:
-                    examples_miss.append(sample)
-                else:
-                    worst = min(
-                        range(len(examples_miss)),
-                        key=lambda i: examples_miss[i]["best_window_jaccard_at_5"],
-                    )
-                    if sample["best_window_jaccard_at_5"] > examples_miss[worst]["best_window_jaccard_at_5"]:
-                        examples_miss[worst] = sample
+            else:
+                n_answerable += 1
+                if row["error"]:
+                    errors.append(row["error"])
+                per_k = row["per_k"]
+                n_spans += row["n_spans"]
+                if row["exact"]:
+                    n_spans_exact += row["n_spans"]
+                n_q_answerable_scored += 1
+                cat = per_cat.setdefault(row["category"], Counter())
+                cat["spans"] += row["n_spans"]
+                for k in KS:
+                    rows = per_k[k]
+                    if any(r["window_hit"] for r in rows):
+                        q_any[k] += 1
+                    if all(r["window_hit"] for r in rows):
+                        q_all[k] += 1
+                    for item in rows:
+                        if item["window_hit"]:
+                            found["window"][k] += 1
+                            if row["exact"]:
+                                found_exact[k] += 1
+                        if item["strict_hit"]:
+                            found["strict"][k] += 1
+                        if item["strict_or_parties_sub"]:
+                            found["strict_parties"][k] += 1
+                        if item["coverage_hit"]:
+                            found["coverage"][k] += 1
+                        if item["raw_substring"]:
+                            found["raw_substring"][k] += 1
+                        if item["norm_substring"]:
+                            found["norm_substring"][k] += 1
+                        if item["strict"] > max_strict:
+                            max_strict = item["strict"]
+                    if k == 5:
+                        cat["window5"] += sum(1 for r in rows if r["window_hit"])
+                sample = row["sample"]
+                if sample["hit"] and len(examples_hit) < 5:
+                    examples_hit.append(sample)
+                elif not sample["hit"]:
+                    if len(examples_miss) < 40:
+                        examples_miss.append(sample)
+                    else:
+                        worst = min(
+                            range(len(examples_miss)),
+                            key=lambda i: examples_miss[i]["best_window_jaccard_at_5"],
+                        )
+                        if sample["best_window_jaccard_at_5"] > examples_miss[worst]["best_window_jaccard_at_5"]:
+                            examples_miss[worst] = sample
             if done % 100 == 0 or done == total_q:
                 elapsed = time.time() - started
                 print(
@@ -423,6 +522,11 @@ def evaluate(binary: str, corpus: Path, contracts: list[dict], limit: int) -> di
         },
         "max_strict_full_chunk_jaccard": max_strict,
         "span_hits_at_k": {name: {str(k): counter[k] for k in KS} for name, counter in found.items()},
+        "exact_pdf_spans": n_spans_exact,
+        "exact_pdf_window_recall_at_k": {
+            str(k): (found_exact[k] / n_spans_exact if n_spans_exact else None) for k in KS
+        },
+        "exact_pdf_window_hits_at_k": {str(k): found_exact[k] for k in KS},
         "question_recall_at_k": {
             "any_gold_span_window": {str(k): (q_any[k] / n_q_answerable_scored if n_q_answerable_scored else None) for k in KS},
             "all_gold_spans_window": {str(k): (q_all[k] / n_q_answerable_scored if n_q_answerable_scored else None) for k in KS},
@@ -446,7 +550,9 @@ def main() -> int:
     ap.add_argument("--knowwise", type=Path, required=True)
     ap.add_argument("--max-contracts", type=int, default=0, help="First N test contracts that have a PDF. 0 means all.")
     ap.add_argument("--timeout-per-file", default="120s")
+    ap.add_argument("--page-overlap", type=int, default=80, help="Tokens per side of a PDF page break. 0 disables the stitch.")
     ap.add_argument("--limit", type=int, default=20, help="Hits retrieved per question. Scores are computed at 1, 5, 10, and 20.")
+    ap.add_argument("--workers", type=int, default=8, help="Parallel searches. The index is read-only.")
     ap.add_argument("--skip-index", action="store_true")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
@@ -460,10 +566,10 @@ def main() -> int:
     if args.max_contracts:
         contracts = contracts[: args.max_contracts]
     corpus = args.work / "corpus"
-    kept, missing = prepare_corpus(contracts, pdfs, corpus)
+    kept, missing, fuzzy = prepare_corpus(contracts, pdfs, corpus)
     if not args.skip_index:
         shutil.rmtree(corpus / ".knowwise", ignore_errors=True)
-    index_report = None if args.skip_index else index_corpus(binary, corpus, args.timeout_per_file)
+    index_report = None if args.skip_index else index_corpus(binary, corpus, args.timeout_per_file, args.page_overlap)
     if index_report and index_report.get("returncode") not in (None, 0):
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps({"index_failed": index_report}, indent=2, default=str) + "\n")
@@ -472,10 +578,10 @@ def main() -> int:
         status = run_kw(binary, ["--root", str(corpus), "status"], timeout=120)
         index_report = {"skipped": True, "status": json.loads(status.stdout)}
     print(
-        f"indexed {len(kept)} PDFs, missing {len(missing)}, scoring questions...",
+        f"indexed {len(kept)} PDFs, fuzzy {len(fuzzy)}, missing {len(missing)}, scoring questions...",
         flush=True,
     )
-    scores = evaluate(binary, corpus, kept, args.limit)
+    scores = evaluate(binary, corpus, kept, args.limit, args.workers)
     out = {
         "knowwise_version": version.stdout.strip(),
         "knowwise_bin": binary,
@@ -485,7 +591,9 @@ def main() -> int:
         "contracts_in_slice": len(contracts),
         "contracts_indexed": len(kept),
         "contracts_missing_pdf": missing,
-        "query": "category name + Details sentence; boilerplate prefix removed",
+        "fuzzy_pdf_matches": fuzzy,
+        "page_overlap_tokens": args.page_overlap,
+        "query": "category + Details, plus synonym expansion for jargon categories; boilerplate prefix removed",
         "primary_metric": (
             "span recall@k: a gold span is found when a contiguous word window in some "
             "top-k chunk has word-set Jaccard >= 0.5 with the span"

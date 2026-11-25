@@ -18,7 +18,7 @@ use tantivy::schema::{
 };
 use tantivy::{IndexReader, IndexWriter, TantivyDocument, Term};
 
-use crate::chunk::{chunk_document, narrow_locator};
+use crate::chunk::{chunk_document_with, narrow_locator};
 use crate::discover::{self, Candidate};
 use crate::error::{Error, Result};
 use crate::extract::{self, Extraction};
@@ -1007,7 +1007,8 @@ impl Index {
             .get(path)
             .ok_or_else(|| Error::invalid(format!("path is not in the index: {path}")))?;
         let document = store::load_document(&self.index_dir, &meta.content_hash)?;
-        let (_text, chunks) = chunk_document(&document.blocks, &document.title);
+        let overlap = self.saved_options().page_overlap_tokens;
+        let (_text, chunks) = chunk_document_with(&document.blocks, &document.title, overlap);
         let chunk = if let Some(ord) = ordinal {
             chunks.into_iter().find(|c| c.ordinal == ord)
         } else if let Some(spec) = spec {
@@ -1217,6 +1218,7 @@ fn prepare_file(
                     document,
                     ReasonCode::Ok,
                     None,
+                    opts.page_overlap_tokens,
                 ));
             }
         }
@@ -1231,6 +1233,7 @@ fn prepare_file(
                 document,
                 ReasonCode::Ok,
                 None,
+                opts.page_overlap_tokens,
             ));
         }
     }
@@ -1260,6 +1263,7 @@ fn prepare_file(
         extraction.document,
         reason,
         extraction.detail,
+        opts.page_overlap_tokens,
     ))
 }
 
@@ -1270,8 +1274,9 @@ fn finish_prepared(
     document: Document,
     reason: ReasonCode,
     detail: Option<String>,
+    page_overlap_tokens: u32,
 ) -> Prepared {
-    let (_text, chunks) = chunk_document(&document.blocks, &document.title);
+    let (_text, chunks) = chunk_document_with(&document.blocks, &document.title, page_overlap_tokens);
     let fields = schema_fields();
     let mut chunk_docs = Vec::new();
     for chunk in &chunks {

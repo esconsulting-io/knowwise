@@ -118,6 +118,7 @@ memory_limit = {}\n\
 store_text = {}\n\
 include_comments = {}\n\
 include_deletions = {}\n\
+page_overlap_tokens = {}\n\
 types = \"{types}\"\n",
         config_fingerprint(opts),
         opts.max_file_size,
@@ -125,6 +126,7 @@ types = \"{types}\"\n",
         opts.store_text,
         opts.include_comments,
         opts.include_deletions,
+        opts.page_overlap_tokens,
     );
     atomic_write(&dir.join("config.toml"), body.as_bytes())
 }

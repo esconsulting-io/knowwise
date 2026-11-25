@@ -68,6 +68,9 @@ pub struct UpdateOptions {
     pub no_default_ignores: bool,
     pub follow_symlinks: bool,
     pub allow_outside_root: bool,
+    /// Tokens kept from each side of a PDF page boundary and indexed as an
+    /// extra chunk. `0` leaves every chunk inside one page.
+    pub page_overlap_tokens: u32,
     pub timeout_per_file: Duration,
     pub no_auto_rebuild: bool,
     pub store_text: bool,
@@ -107,6 +110,7 @@ impl Default for UpdateOptions {
             no_default_ignores: false,
             follow_symlinks: false,
             allow_outside_root: false,
+            page_overlap_tokens: 0,
             timeout_per_file: Duration::from_secs(30),
             no_auto_rebuild: false,
             store_text: true,
@@ -137,6 +141,8 @@ pub(crate) struct SavedOptions {
     pub no_default_ignores: bool,
     pub follow_symlinks: bool,
     pub allow_outside_root: bool,
+    #[serde(default)]
+    pub page_overlap_tokens: u32,
     pub timeout_per_file_ms: u64,
     pub store_text: bool,
     pub memory_limit: u64,
@@ -160,6 +166,7 @@ impl SavedOptions {
             no_default_ignores: opts.no_default_ignores,
             follow_symlinks: opts.follow_symlinks,
             allow_outside_root: opts.allow_outside_root,
+            page_overlap_tokens: opts.page_overlap_tokens,
             timeout_per_file_ms: opts.timeout_per_file.as_millis().min(u64::MAX as u128) as u64,
             store_text: opts.store_text,
             memory_limit: opts.memory_limit,
@@ -178,6 +185,7 @@ impl SavedOptions {
         opts.no_default_ignores = self.no_default_ignores;
         opts.follow_symlinks = self.follow_symlinks;
         opts.allow_outside_root = self.allow_outside_root;
+        opts.page_overlap_tokens = self.page_overlap_tokens;
         opts.timeout_per_file = Duration::from_millis(self.timeout_per_file_ms);
         opts.store_text = self.store_text;
         opts.memory_limit = self.memory_limit;
@@ -407,7 +415,7 @@ pub(crate) fn config_fingerprint(opts: &UpdateOptions) -> String {
         .unwrap_or_else(|| vec!["*"]);
     types.sort_unstable();
     let raw = format!(
-        "fmt={}|tok={}|min={}|max={}|comments={}|deletions={}|store={}|maxfile={}|mem={}|types={}",
+        "fmt={}|tok={}|min={}|max={}|comments={}|deletions={}|store={}|maxfile={}|mem={}|overlap={}|types={}",
         crate::INDEX_FORMAT,
         crate::TOKENIZER_ID,
         crate::CHUNK_MIN_TOKENS,
@@ -417,6 +425,7 @@ pub(crate) fn config_fingerprint(opts: &UpdateOptions) -> String {
         opts.store_text as u8,
         opts.max_file_size,
         opts.memory_limit,
+        opts.page_overlap_tokens,
         types.join(",")
     );
     blake3::hash(raw.as_bytes()).to_hex().to_string()

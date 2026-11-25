@@ -87,7 +87,7 @@ pub fn detect_bytes(path_hint: &str, bytes: &[u8]) -> Detected {
 
 fn detect_text_like(path: &Path, prefix: &[u8]) -> Detected {
     let ext = extension(path);
-    if is_email_ext(ext) {
+    if is_email_ext(&ext) {
         return Detected::Unsupported { detail: "email" };
     }
     if ext == "epub" {
@@ -97,16 +97,16 @@ fn detect_text_like(path: &Path, prefix: &[u8]) -> Detected {
         return Detected::Unsupported { detail: "rtf" };
     }
     if has_utf16_bom(prefix) || !has_nul(&prefix[..prefix.len().min(8192)]) {
-        if is_html_ext(ext) || (looks_like_html(prefix) && !is_structured_text_ext(ext)) {
+        if is_html_ext(&ext) || (looks_like_html(prefix) && !is_structured_text_ext(&ext)) {
             return Detected::Html;
         }
-        return Detected::Text(text_kind(ext));
+        return Detected::Text(text_kind(&ext));
     }
     Detected::Unsupported { detail: "binary" }
 }
 
 fn detect_package_dir(path: &Path) -> Detected {
-    let kind = match extension(path) {
+    let kind = match extension(path).as_str() {
         "pages" => DocType::Pages,
         _ => DocType::Key,
     };
@@ -190,7 +190,7 @@ fn detect_zip<R: Read + Seek>(path: &Path, reader: R) -> Detected {
         .iter()
         .any(|n| n.ends_with("index.apxl") || n.ends_with("index.apxl.gz"));
     if iwa || apxl {
-        let kind = match extension(path) {
+        let kind = match extension(path).as_str() {
             "pages" => DocType::Pages,
             "key" => DocType::Key,
             _ => DocType::Pages,
@@ -287,8 +287,13 @@ fn has_utf16_bom(prefix: &[u8]) -> bool {
     prefix.starts_with(&[0xFF, 0xFE]) || prefix.starts_with(&[0xFE, 0xFF])
 }
 
-fn extension(path: &Path) -> &str {
-    path.extension().and_then(|e| e.to_str()).unwrap_or("")
+/// File extension in ASCII lowercase. `.PDF` and `.pdf` are the same hint.
+/// Detection of a PDF still comes from the `%PDF-` magic, not the extension.
+fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
 }
 
 fn text_kind(ext: &str) -> DocType {
@@ -317,6 +322,19 @@ fn is_email_ext(ext: &str) -> bool {
 
 /// Read an entire file with a hard cap. Errors as resource limit when over the cap.
 #[allow(dead_code)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_magic_matches_either_extension_case() {
+        let bytes = b"%PDF-1.7\n1 0 obj\n";
+        assert_eq!(detect_bytes("Contract.PDF", bytes), Detected::Pdf);
+        assert_eq!(detect_bytes("contract.pdf", bytes), Detected::Pdf);
+        assert_eq!(extension(Path::new("Contract.PDF")), "pdf");
+    }
+}
+
 pub fn read_limited(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
     let meta = std::fs::metadata(path)?;
     if meta.len() > cap {

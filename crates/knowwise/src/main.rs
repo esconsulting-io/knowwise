@@ -86,6 +86,10 @@ enum Command {
         follow_symlinks: bool,
         #[arg(long)]
         allow_outside_root: bool,
+        /// Tokens from each side of a PDF page break indexed as an extra chunk.
+        /// 0, the default, keeps every chunk inside one page.
+        #[arg(long, default_value_t = 0)]
+        page_overlap: u32,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -246,6 +250,7 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             no_default_ignores,
             follow_symlinks,
             allow_outside_root,
+            page_overlap,
             dry_run,
             timeout_per_file,
             strict,
@@ -265,6 +270,7 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             opts.no_default_ignores = no_default_ignores;
             opts.follow_symlinks = follow_symlinks;
             opts.allow_outside_root = allow_outside_root;
+            opts.page_overlap_tokens = page_overlap;
             opts.dry_run = dry_run;
             opts.no_auto_rebuild = no_auto_rebuild;
             opts.store_text = !no_store_text;

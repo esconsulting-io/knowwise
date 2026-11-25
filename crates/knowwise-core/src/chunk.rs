@@ -42,6 +42,17 @@ struct Piece {
 }
 
 pub fn chunk_document(blocks: &[Block], doc_title: &str) -> (String, Vec<ChunkDraft>) {
+    chunk_document_with(blocks, doc_title, 0)
+}
+
+/// Like [`chunk_document`], and when `page_overlap_tokens` is greater than
+/// zero, also indexes a stitch of the end of each PDF page with the start of
+/// the next page. Existing per-page chunks are unchanged. `0` is the default.
+pub fn chunk_document_with(
+    blocks: &[Block],
+    doc_title: &str,
+    page_overlap_tokens: u32,
+) -> (String, Vec<ChunkDraft>) {
     let pieces = split_large(blocks);
     let mut lines: Vec<String> = Vec::new();
     let mut line_of_piece: Vec<(u32, u32)> = Vec::new();
@@ -83,42 +94,141 @@ pub fn chunk_document(blocks: &[Block], doc_title: &str) -> (String, Vec<ChunkDr
 
     let mut chunks = Vec::new();
     for (ordinal, group) in groups.into_iter().enumerate() {
-        let start_piece = *group.first().unwrap();
-        let end_piece = *group.last().unwrap();
-        let text = group
-            .iter()
-            .map(|i| pieces[*i].text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let title = group
-            .iter()
-            .rev()
-            .find_map(|i| heading_title(&pieces[*i]))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| doc_title.to_string());
-        let locator = merge_range(&pieces[start_piece].locator, &pieces[end_piece].locator);
-        let first_line = line_of_piece[start_piece].0;
-        let line_map = group
-            .iter()
-            .map(|i| LineSpan {
-                first: line_of_piece[*i].0 - first_line,
-                lines: line_of_piece[*i].1 - line_of_piece[*i].0 + 1,
-                locator: pieces[*i].locator.clone(),
-            })
-            .collect();
-        chunks.push(ChunkDraft {
-            ordinal: ordinal as u32,
-            text,
-            text_line_start: line_of_piece[start_piece].0,
-            text_line_end: line_of_piece[end_piece].1,
-            block_start: pieces[start_piece].source_index,
-            block_end: pieces[end_piece].source_index,
-            title,
-            locator,
-            line_map,
-        });
+        chunks.push(chunk_from_pieces(
+            &pieces,
+            &line_of_piece,
+            &group,
+            ordinal as u32,
+            doc_title,
+        ));
+    }
+    if page_overlap_tokens > 0 {
+        let side = page_overlap_tokens.min(CHUNK_MAX_TOKENS / 2).max(1);
+        let extra = page_boundary_chunks(&pieces, &line_of_piece, doc_title, side, chunks.len() as u32);
+        chunks.extend(extra);
     }
     (extracted, chunks)
+}
+
+fn chunk_from_pieces(
+    pieces: &[Piece],
+    line_of_piece: &[(u32, u32)],
+    group: &[usize],
+    ordinal: u32,
+    doc_title: &str,
+) -> ChunkDraft {
+    let start_piece = *group.first().expect("chunk group is not empty");
+    let end_piece = *group.last().expect("chunk group is not empty");
+    let text = group
+        .iter()
+        .map(|i| pieces[*i].text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let title = group
+        .iter()
+        .rev()
+        .find_map(|i| heading_title(&pieces[*i]))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| doc_title.to_string());
+    let locator = merge_range(&pieces[start_piece].locator, &pieces[end_piece].locator);
+    let first_line = line_of_piece[start_piece].0;
+    let line_map = group
+        .iter()
+        .map(|i| LineSpan {
+            first: line_of_piece[*i].0 - first_line,
+            lines: line_of_piece[*i].1 - line_of_piece[*i].0 + 1,
+            locator: pieces[*i].locator.clone(),
+        })
+        .collect();
+    ChunkDraft {
+        ordinal,
+        text,
+        text_line_start: line_of_piece[start_piece].0,
+        text_line_end: line_of_piece[end_piece].1,
+        block_start: pieces[start_piece].source_index,
+        block_end: pieces[end_piece].source_index,
+        title,
+        locator,
+        line_map,
+    }
+}
+
+fn pdf_page(container: &str) -> Option<u32> {
+    container.strip_prefix("page:")?.parse().ok()
+}
+
+/// Tail of page N and head of page N+1, each up to `side` tokens.
+fn page_boundary_chunks(
+    pieces: &[Piece],
+    line_of_piece: &[(u32, u32)],
+    doc_title: &str,
+    side: u32,
+    start_ord: u32,
+) -> Vec<ChunkDraft> {
+    let mut pages: Vec<(u32, Vec<usize>)> = Vec::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        let Some(page) = pdf_page(&piece.container) else {
+            continue;
+        };
+        if pages.last().is_some_and(|(prev, _)| *prev == page) {
+            pages.last_mut().expect("page just pushed").1.push(i);
+        } else {
+            pages.push((page, vec![i]));
+        }
+    }
+    let mut out = Vec::new();
+    for pair in pages.windows(2) {
+        let (left_page, left) = &pair[0];
+        let (right_page, right) = &pair[1];
+        if *right_page != left_page.saturating_add(1) {
+            continue;
+        }
+        let tail = take_edge(pieces, left, side, true);
+        let head = take_edge(pieces, right, side, false);
+        if tail.is_empty() || head.is_empty() {
+            continue;
+        }
+        let mut group = tail;
+        group.extend(head);
+        out.push(chunk_from_pieces(
+            pieces,
+            line_of_piece,
+            &group,
+            start_ord + out.len() as u32,
+            doc_title,
+        ));
+    }
+    out
+}
+
+fn consider_edge(pieces: &[Piece], i: usize, chosen: &mut Vec<usize>, tokens: &mut u32, budget: u32) -> bool {
+    let t = token_count(&pieces[i].text).max(1);
+    if (!chosen.is_empty() && *tokens + t > budget) || (chosen.is_empty() && t > budget) {
+        return false;
+    }
+    chosen.push(i);
+    *tokens += t;
+    *tokens < budget
+}
+
+fn take_edge(pieces: &[Piece], idxs: &[usize], budget: u32, from_end: bool) -> Vec<usize> {
+    let mut chosen = Vec::new();
+    let mut tokens = 0u32;
+    if from_end {
+        for &i in idxs.iter().rev() {
+            if !consider_edge(pieces, i, &mut chosen, &mut tokens, budget) {
+                break;
+            }
+        }
+        chosen.reverse();
+    } else {
+        for &i in idxs {
+            if !consider_edge(pieces, i, &mut chosen, &mut tokens, budget) {
+                break;
+            }
+        }
+    }
+    chosen
 }
 
 fn heading_title(piece: &Piece) -> Option<String> {
@@ -503,5 +613,38 @@ mod tests {
         assert_eq!(chunks[0].text_line_start, 1);
         assert!(chunks[0].text.contains("short"));
         assert!(chunks.iter().any(|c| c.text.contains("other section")));
+    }
+
+    fn pdf_line(text: &str, page: u32, line: u32) -> Block {
+        Block {
+            text: text.into(),
+            locator: Locator::Pdf {
+                page,
+                page_label: None,
+                line_start: line,
+                line_end: line,
+            },
+            heading_path: Vec::new(),
+            kind: BlockKind::Paragraph,
+            container: format!("page:{page}"),
+        }
+    }
+
+    #[test]
+    fn page_overlap_adds_a_boundary_chunk_without_dropping_pages() {
+        let blocks = vec![
+            pdf_line("alpha beta", 1, 1),
+            pdf_line("gamma delta", 1, 2),
+            pdf_line("epsilon zeta", 2, 1),
+            pdf_line("eta theta", 2, 2),
+        ];
+        let (_text, plain) = chunk_document(&blocks, "title");
+        let (_text, overlapped) = chunk_document_with(&blocks, "title", 2);
+        assert_eq!(plain.len() + 1, overlapped.len());
+        let stitch = overlapped.last().expect("boundary chunk");
+        assert!(stitch.text.contains("gamma delta"), "{}", stitch.text);
+        assert!(stitch.text.contains("epsilon zeta"), "{}", stitch.text);
+        assert!(!stitch.text.contains("alpha beta"), "{}", stitch.text);
+        assert!(!stitch.text.contains("eta theta"), "{}", stitch.text);
     }
 }

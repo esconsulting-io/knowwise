@@ -35,7 +35,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import eval_retrieval as er  # noqa: E402
 
-MODEL = "anthropic/claude-haiku-5.5"
+MODEL = "z-ai/glm-5.3-flash"
 URL = "https://openrouter.ai/api/v1/chat/completions"
 IOU = 0.5
 

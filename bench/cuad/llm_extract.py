@@ -7,6 +7,10 @@ threshold, a prediction matches a gold span when word-set Jaccard is >= 0.5
 substring). AUPR is the area under the precision-recall curve of that sweep.
 Precision at 80% and 90% recall uses the same monotonically interpolated curve.
 
+With --clauses-csv, the same spans are also scored with the Preda (2026)
+Exact Match, token F1, and ROUGE-L definitions in thesis_metrics.py. That
+score needs the extractor. KnowWise passages alone are not enough.
+
 Predictions are written as nbest_predictions_.json: question id -> a list of
 {"text", "probability", "start_logit", "end_logit"}.
 
@@ -382,8 +386,18 @@ def main() -> int:
     ap.add_argument("--work", type=Path, required=True)
     ap.add_argument("--knowwise", type=Path, required=True)
     ap.add_argument("--max-contracts", type=int, default=0)
-    ap.add_argument("--page-overlap", type=int, default=80)
+    ap.add_argument(
+        "--page-overlap",
+        type=int,
+        default=80,
+        help="Tokens per side of a PDF page break. The reported GLM run used 0.",
+    )
     ap.add_argument("--retrieve-k", type=int, default=8)
+    ap.add_argument(
+        "--clauses-csv",
+        type=Path,
+        help="CUAD master_clauses.csv. When set, also score Preda (2026) metrics on the test contracts.",
+    )
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--model", default=MODEL)
     ap.add_argument("--skip-index", action="store_true")
@@ -495,6 +509,16 @@ def main() -> int:
     gold = gold_of(kept)
     # Questions the index could not cover are absent from nbest. Score only ids we asked.
     metrics = score_nbest(nbest, gold)
+    thesis = None
+    if args.clauses_csv:
+        import thesis_metrics as tm
+
+        titles = {contract["_title"] for contract in kept}
+        pairs = tm.load_pairs(args.clauses_csv, titles)
+        pred_spans = {}
+        for question_id, items in nbest.items():
+            pred_spans[tm.split_question_id(question_id)] = [item["text"] for item in items if item.get("text")]
+        thesis = tm.score(pairs, pred_spans)
     nbest_path = args.out.with_suffix(".nbest.json")
     nbest_path.write_text(json.dumps(nbest))
     summary = {
@@ -510,8 +534,13 @@ def main() -> int:
         "examples": examples,
         "nbest": str(nbest_path),
     }
+    if thesis is not None:
+        summary["thesis_metrics"] = thesis
     args.out.write_text(json.dumps(summary, indent=2) + "\n")
-    print(json.dumps({k: summary[k] for k in ("model", "contracts", "questions", "usage", "metrics")}, indent=2))
+    shown = ["model", "contracts", "questions", "usage", "metrics"]
+    if "thesis_metrics" in summary:
+        shown.append("thesis_metrics")
+    print(json.dumps({k: summary[k] for k in shown}, indent=2))
     print(f"wrote {args.out}")
     return 0
 

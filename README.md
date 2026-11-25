@@ -32,6 +32,7 @@ The output above is real. It comes from [`fixtures/corpus`](fixtures/corpus), th
 - [What gets indexed](#what-gets-indexed)
 - [Architecture](#architecture)
 - [MADQA](#madqa)
+- [CUAD](#cuad)
 - [Exit codes](#exit-codes)
 - [Development](#development)
 
@@ -277,7 +278,7 @@ The full design is in [docs/design.md](docs/design.md). Spike notes and deviatio
 | `crates/knowwise` | the CLI and the MCP server |
 | `crates/fixture-gen` | regenerates `fixtures/corpus` deterministically |
 | `schemas/` | JSON Schemas for `search`, `status`, and error output |
-| `bench/` | perf script and the MADQA document-QA harness |
+| `bench/` | perf script, the MADQA document-QA harness, and the CUAD harness |
 | `fuzz/` | cargo-fuzz targets for the PDF, ZIP, CFB, and HTML parsers |
 
 ---
@@ -296,6 +297,30 @@ On the **140 text-layer `dev` questions** (all gold evidence pages indexed in Kn
 - **Overall `dev` (`n = 200`, including 60 questions on scanned/no-text-layer PDFs)**: **0.401 Doc F1** / **0.338 Page F1**
 
 KnowWise's BM25/index retrieval is performing right at or above the paper's BM25 & managed-RAG baselines on every PDF that has a text layer (cf. MADQA paper test-set Page F1: Human + BM25 79.3%, Claude Sonnet 4.5 + BM25 79.1%, Gemini 3 Pro + Google File Search 70.1%, M3DocRAG 68.2%).
+
+---
+
+## CUAD
+
+[`bench/cuad`](bench/cuad/README.md) runs the [Contract Understanding Atticus Dataset](https://github.com/TheAtticusProject/cuad) test split. KnowWise retrieves passages. An extractor has to turn those passages into clause spans before the clause-extraction metrics apply. The run below is KnowWise search plus `z-ai/glm-5.3-flash` on OpenRouter: one search per question, `--page-overlap 0`, `--retrieve-k 8`, all 102 test contracts.
+
+On the official CUAD span metric (Jaccard ≥ 0.5, full 4,182-question test set) that run scores **AUPR 0.396**. Recall at the lowest confidence is 0.553, so precision at 80% and 90% recall is 0.
+
+The same spans, scored with the metrics defined by Preda (2026), on the 3,460 questions that thesis keeps inside the official test contracts (855 present, 2,605 absent):
+
+| system | set | Exact Match | EM present | EM absent | Token F1 | ROUGE-L |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| KnowWise + GLM 5.3 Flash | 3,460 test-contract questions | 0.791 | 0.927 | 0.747 | 0.633 | 0.578 |
+| Iterative, GPT-5-mini | 1,000 balanced | 0.800 | 0.860 | 0.740 | 0.538 | 0.490 |
+| Iterative, Gemma4 e4b | 5,427-pair main run | 0.744 | 0.734 | 0.750 | 0.505 | 0.467 |
+| Iterative, Gemma4 e4b | 1,000 balanced | 0.741 | 0.714 | 0.768 | 0.500 | 0.472 |
+| Retrieve-and-extract, Gemma4 e4b | 1,000 balanced | 0.676 | 0.652 | 0.700 | 0.346 | 0.315 |
+| Retrieve-and-extract, Gemma4 e4b | 5,427-pair main run | 0.687 | 0.668 | 0.698 | 0.341 | 0.308 |
+| Retrieve-and-extract, GPT-5-mini | 1,000 balanced | 0.711 | 0.536 | 0.886 | 0.314 | 0.283 |
+
+Rows are ordered by token F1. Exact Match is the presence verdict from that thesis: a present clause counts when any span is returned, and an absent clause counts when none is. Token F1 and ROUGE-L are the span-text scores. The KnowWise row is the test-contract slice of the thesis label filter. The Gemma main rows are that thesis's 5,427-pair run. The GPT-5-mini rows are its 1,000-question balanced sample. Commands that rescore a saved run, or repeat the extraction, are in [bench/cuad/README.md](bench/cuad/README.md).
+
+A. Preda, *LLM-Orchestrated Iterative Retrieval for Contract Clause Extraction: A Controlled Study on CUAD*, Master's thesis, Delft University of Technology, 2026. <https://resolver.tudelft.nl/uuid:1cca8afa-7aae-425c-9d06-ce98dce177b9>
 
 ---
 
@@ -323,7 +348,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The MADQA harness does not download the dataset by itself. To fetch it and score a real split, see [bench/madqa/README.md](bench/madqa/README.md).
+The MADQA harness does not download the dataset by itself. To fetch it and score a real split, see [bench/madqa/README.md](bench/madqa/README.md). The CUAD harness does not download CUAD either. See [bench/cuad/README.md](bench/cuad/README.md).
 
 ## License
 

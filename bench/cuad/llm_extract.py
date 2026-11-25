@@ -119,11 +119,14 @@ def contract_context(contract: dict) -> str:
 
 SYSTEM = (
     "You extract verbatim clause spans from contract passages. "
-    "Reply with JSON only, no markdown: {\"spans\":[{\"text\":\"...\",\"confidence\":0.0}]}. "
-    "text must be copied exactly from one passage, the clause itself, not a paraphrase and not the whole page. "
-    "Use several spans when several separate clauses answer the question. "
-    "confidence is from 0 to 1: 0.9 or higher only when the wording clearly answers the question, "
-    "0.5 to 0.75 when it is partial, and an empty spans list when none of the passages answer it."
+    "Reply with one span per line and no other text:\n"
+    "SPAN <confidence> <verbatim text>\n"
+    "confidence is from 0 to 1. Use 0.9 or higher only when the wording clearly answers the question, "
+    "and 0.5 to 0.75 when it is partial. "
+    "Copy the text from one passage, on a single line, with spaces instead of line breaks. "
+    "Do not paraphrase and do not return the whole page. "
+    "Use several SPAN lines when several separate clauses answer the question. "
+    "If none of the passages answer it, reply with exactly NONE."
 )
 
 
@@ -162,11 +165,23 @@ def parse_spans(content: str) -> dict:
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
-    data = json.loads(text)
-    spans = data.get("spans") if isinstance(data, dict) else None
-    if not isinstance(spans, list):
-        raise ValueError("response has no spans list")
-    return {"spans": spans}
+        text = text.strip()
+    if text.upper() == "NONE" or text == "":
+        return {"spans": []}
+    spans = []
+    for line in text.splitlines():
+        match = re.match(r"SPAN\s+([0-9]*\.?[0-9]+)\s+(.*\S)\s*$", line.strip())
+        if match:
+            spans.append({"text": match.group(2).strip(), "confidence": float(match.group(1))})
+    if spans:
+        return {"spans": spans}
+    # Some replies still come back as JSON.
+    if text.startswith("{"):
+        data = json.loads(text)
+        found = data.get("spans") if isinstance(data, dict) else None
+        if isinstance(found, list):
+            return {"spans": found}
+    raise ValueError("response had no SPAN lines")
 
 
 def call_model(token: str, model: str, question: str, passages: list[str]) -> tuple[list[dict], dict, str | None]:
@@ -190,7 +205,14 @@ def call_model(token: str, model: str, question: str, passages: list[str]) -> tu
                     last = err.read().decode()[:300]
                 except Exception:
                     pass
-            time.sleep(min(8, 2**attempt))
+                time.sleep(min(8, 2**attempt))
+            elif isinstance(err, (urllib.error.URLError, TimeoutError)):
+                time.sleep(min(8, 2**attempt))
+            else:
+                # A parse failure is the model's text, not a transport error. One retry is enough.
+                if attempt >= 1:
+                    break
+                time.sleep(0.5)
     return [], usage_total, last
 
 

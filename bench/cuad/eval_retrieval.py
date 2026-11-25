@@ -48,6 +48,7 @@ from pathlib import Path
 
 IOU_THRESH = 0.5
 KS = (1, 5, 10, 20)
+USE_EXPANSION = True
 
 
 def official_jaccard(gt: str, pred: str) -> float:
@@ -131,7 +132,7 @@ def query_from_question(question: str) -> tuple[str, str]:
     marker = "Details:"
     details = rest.split(marker, 1)[1].strip() if marker in rest else ""
     query = f"{category} {details}".strip()
-    extra = QUERY_EXPANSIONS.get(category)
+    extra = QUERY_EXPANSIONS.get(category) if USE_EXPANSION else None
     if extra:
         query = f"{query} {extra}"
     return category, " ".join(query.split())
@@ -551,6 +552,7 @@ def main() -> int:
     ap.add_argument("--max-contracts", type=int, default=0, help="First N test contracts that have a PDF. 0 means all.")
     ap.add_argument("--timeout-per-file", default="120s")
     ap.add_argument("--page-overlap", type=int, default=80, help="Tokens per side of a PDF page break. 0 disables the stitch.")
+    ap.add_argument("--no-query-expansion", action="store_true", help="Use only the category and Details sentence as the query.")
     ap.add_argument("--limit", type=int, default=20, help="Hits retrieved per question. Scores are computed at 1, 5, 10, and 20.")
     ap.add_argument("--workers", type=int, default=8, help="Parallel searches. The index is read-only.")
     ap.add_argument("--skip-index", action="store_true")
@@ -559,6 +561,8 @@ def main() -> int:
     if args.limit < 20:
         raise SystemExit("--limit must be >= 20 so recall@20 is defined")
 
+    global USE_EXPANSION
+    USE_EXPANSION = not args.no_query_expansion
     binary = str(args.knowwise)
     version = subprocess.run([binary, "version"], capture_output=True, text=True, check=True)
     contracts = load_contracts(args.test_json)
@@ -593,7 +597,12 @@ def main() -> int:
         "contracts_missing_pdf": missing,
         "fuzzy_pdf_matches": fuzzy,
         "page_overlap_tokens": args.page_overlap,
-        "query": "category + Details, plus synonym expansion for jargon categories; boilerplate prefix removed",
+        "query_expansion": USE_EXPANSION,
+        "query": (
+            "category + Details, plus synonym expansion for jargon categories; boilerplate prefix removed"
+            if USE_EXPANSION
+            else "category + Details; boilerplate prefix removed"
+        ),
         "primary_metric": (
             "span recall@k: a gold span is found when a contiguous word window in some "
             "top-k chunk has word-set Jaccard >= 0.5 with the span"

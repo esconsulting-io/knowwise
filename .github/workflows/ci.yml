@@ -2,7 +2,12 @@ name: ci
 
 on:
   push:
+    branches: [main]
+    paths-ignore: ['docs/**', '**/*.md']
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore: ['docs/**', '**/*.md']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,6 +22,7 @@ env:
 jobs:
   test:
     name: fmt, clippy, test
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -40,6 +46,7 @@ jobs:
 
   msrv:
     name: msrv (1.89)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -53,6 +60,7 @@ jobs:
 
   semver:
     name: cargo-semver-checks
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -74,6 +82,7 @@ jobs:
 
   deny:
     name: cargo-deny
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -85,6 +94,7 @@ jobs:
 
   musl:
     name: linux musl (static)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -106,6 +116,8 @@ jobs:
 
   macos:
     name: macos
+    # macOS bills at 10x and Windows at 2x; run on main, not on every PR push.
+    if: github.event_name != 'pull_request'
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -116,6 +128,8 @@ jobs:
 
   windows:
     name: windows
+    # macOS bills at 10x and Windows at 2x; run on main, not on every PR push.
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 40
     steps:

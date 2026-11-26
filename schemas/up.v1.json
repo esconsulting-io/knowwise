@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://knowwise.dev/schemas/up.v1.json",
+  "$id": "https://esconsulting.io/knowwise/schemas/up.v1.json",
   "type": "object",
   "required": [
     "schema",

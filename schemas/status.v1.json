@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://knowwise.dev/schemas/status.v1.json",
+  "$id": "https://esconsulting.io/knowwise/schemas/status.v1.json",
   "type": "object",
   "required": ["schema", "index_root", "index_dir", "index_format", "tokenizer", "documents", "chunks", "by_type", "size_bytes", "skip_counts", "freshness"],
   "properties": {

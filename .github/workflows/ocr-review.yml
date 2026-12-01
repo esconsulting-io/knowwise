@@ -12,12 +12,24 @@ name: OpenCodeReview
 # marked ready for review; drafts and later pushes do not trigger a review. A
 # maintainer can ask again with a comment that starts with /open-code-review
 # or @open-code-review; the same skip still applies.
+#
+# Only pull requests opened by a member, owner, or collaborator are reviewed
+# automatically. pull_request_target skips the fork approval setting, so
+# without this check any outside pull request would spend the OpenRouter key.
+# A maintainer can review an outside pull request with the comment above.
 
 concurrency:
   group: >-
     ${{
       (
-        github.event_name == 'pull_request_target'
+        (
+          github.event_name == 'pull_request_target'
+          && (
+            github.event.pull_request.author_association == 'MEMBER'
+            || github.event.pull_request.author_association == 'OWNER'
+            || github.event.pull_request.author_association == 'COLLABORATOR'
+          )
+        )
         || (
           github.event_name == 'issue_comment'
           && github.event.issue.pull_request
@@ -54,7 +66,15 @@ jobs:
     runs-on: ubicloud-standard-2
     timeout-minutes: 30
     if: |
-      (github.event_name == 'pull_request_target' && !github.event.pull_request.draft)
+      (
+        github.event_name == 'pull_request_target'
+        && !github.event.pull_request.draft
+        && (
+          github.event.pull_request.author_association == 'MEMBER'
+          || github.event.pull_request.author_association == 'OWNER'
+          || github.event.pull_request.author_association == 'COLLABORATOR'
+        )
+      )
       || (
         github.event_name == 'issue_comment'
         && github.event.issue.pull_request

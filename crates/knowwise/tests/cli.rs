@@ -1006,6 +1006,7 @@ fn find_symbol_and_outline_over_mcp_and_cli() {
     let body: serde_json::Value = serde_json::from_str(&found).unwrap();
     assert_eq!(body["schema"], "knowwise.find/v1");
     assert_eq!(body["hits"][0]["symbol"], "Query.add_q");
+    assert_eq!(body["hits"][0]["parent"], "Query");
     assert_eq!(body["hits"][0]["path"], "app.py");
 
     let outline = stdout_ok(&["--root", root, "--format", "json", "outline", "app.py"]);
@@ -1049,6 +1050,7 @@ fn find_symbol_and_outline_over_mcp_and_cli() {
     assert_eq!(call["result"]["isError"], false, "{call}");
     let hit = &call["result"]["structuredContent"]["hits"][0];
     assert_eq!(hit["symbol"], "Query.add_q");
+    assert_eq!(hit["parent"], "Query");
 
     let outlined = session.call("outline", serde_json::json!({ "path": "app.py" }));
     assert_eq!(outlined["result"]["isError"], false, "{outlined}");

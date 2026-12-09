@@ -1229,6 +1229,9 @@ impl Index {
                     (text.0, text.1)
                 }
             };
+            let parent = symbol
+                .rsplit_once('.')
+                .map(|(parent, _)| parent.to_string());
             hits.push(SymbolHit {
                 path: hit.path,
                 symbol,
@@ -1237,7 +1240,7 @@ impl Index {
                 signature: hit.signature.unwrap_or_default(),
                 line_start,
                 line_end,
-                parent: None,
+                parent,
                 score: hit.score,
             });
         }

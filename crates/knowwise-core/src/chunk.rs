@@ -28,6 +28,13 @@ pub struct ChunkDraft {
     pub title: String,
     pub locator: Locator,
     pub line_map: Vec<LineSpan>,
+    /// `prose` or `code`. Empty on a chunk built before routing was applied.
+    pub doc_class: String,
+    pub symbol_path: String,
+    pub kind: String,
+    pub language: String,
+    pub signature: String,
+    pub parent: String,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +123,12 @@ pub fn chunk_document(blocks: &[Block], doc_title: &str) -> (String, Vec<ChunkDr
             title,
             locator,
             line_map,
+            doc_class: String::new(),
+            symbol_path: String::new(),
+            kind: String::new(),
+            language: String::new(),
+            signature: String::new(),
+            parent: String::new(),
         });
     }
     (extracted, chunks)
@@ -325,6 +338,22 @@ fn merge_range(start: &Locator, end: &Locator) -> Locator {
             paragraph_end: *end_p,
             notes: *notes,
         },
+        (
+            Code {
+                line_start,
+                symbol_path,
+                kind_name,
+                language,
+                ..
+            },
+            Code { line_end, .. },
+        ) => Code {
+            line_start: *line_start,
+            line_end: *line_end,
+            symbol_path: symbol_path.clone(),
+            kind_name: kind_name.clone(),
+            language: language.clone(),
+        },
         _ => start.clone(),
     }
 }
@@ -351,6 +380,11 @@ pub fn sub_locator(locator: &Locator, first: u32, last: u32) -> Locator {
             ..
         }
         | Locator::Pdf {
+            line_start,
+            line_end,
+            ..
+        }
+        | Locator::Code {
             line_start,
             line_end,
             ..

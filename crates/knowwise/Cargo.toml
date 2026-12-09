@@ -17,7 +17,7 @@ name = "knowwise"
 path = "src/main.rs"
 
 [dependencies]
-knowwise-core = { version = "0.3.0", path = "../knowwise-core" }
+knowwise-core = { version = "0.4.0", path = "../knowwise-core" }
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "sync", "time"] }

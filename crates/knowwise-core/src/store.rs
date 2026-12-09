@@ -22,6 +22,9 @@ pub struct DocMeta {
     pub chunks: u32,
     pub best_effort: bool,
     pub title: String,
+    /// `prose` or `code`. Empty on a manifest written before routing.
+    #[serde(default)]
+    pub doc_class: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

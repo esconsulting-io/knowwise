@@ -52,6 +52,9 @@ fn detect_prefix(path: &Path, prefix: &[u8]) -> Option<Detected> {
     if prefix.starts_with(b"%PDF-") {
         return Some(Detected::Pdf);
     }
+    if is_binary_magic(prefix) {
+        return Some(Detected::Unsupported { detail: "binary" });
+    }
     if prefix.starts_with(&[0x1f, 0x8b])
         || prefix.starts_with(b"7z\xbc\xaf'\x1c")
         || prefix.starts_with(b"Rar!")
@@ -87,7 +90,7 @@ pub fn detect_bytes(path_hint: &str, bytes: &[u8]) -> Detected {
 
 fn detect_text_like(path: &Path, prefix: &[u8]) -> Detected {
     let ext = extension(path);
-    if is_email_ext(ext) {
+    if is_email_ext(&ext) {
         return Detected::Unsupported { detail: "email" };
     }
     if ext == "epub" {
@@ -97,16 +100,22 @@ fn detect_text_like(path: &Path, prefix: &[u8]) -> Detected {
         return Detected::Unsupported { detail: "rtf" };
     }
     if has_utf16_bom(prefix) || !has_nul(&prefix[..prefix.len().min(8192)]) {
-        if is_html_ext(ext) || (looks_like_html(prefix) && !is_structured_text_ext(ext)) {
+        if !has_utf16_bom(prefix)
+            && std::str::from_utf8(prefix).is_err()
+            && control_ratio(prefix) > 0.05
+        {
+            return Detected::Unsupported { detail: "binary" };
+        }
+        if is_html_ext(&ext) || (looks_like_html(prefix) && !is_structured_text_ext(&ext)) {
             return Detected::Html;
         }
-        return Detected::Text(text_kind(ext));
+        return Detected::Text(text_kind(&ext));
     }
     Detected::Unsupported { detail: "binary" }
 }
 
 fn detect_package_dir(path: &Path) -> Detected {
-    let kind = match extension(path) {
+    let kind = match extension(path).as_str() {
         "pages" => DocType::Pages,
         _ => DocType::Key,
     };
@@ -190,7 +199,7 @@ fn detect_zip<R: Read + Seek>(path: &Path, reader: R) -> Detected {
         .iter()
         .any(|n| n.ends_with("index.apxl") || n.ends_with("index.apxl.gz"));
     if iwa || apxl {
-        let kind = match extension(path) {
+        let kind = match extension(path).as_str() {
             "pages" => DocType::Pages,
             "key" => DocType::Key,
             _ => DocType::Pages,
@@ -287,8 +296,115 @@ fn has_utf16_bom(prefix: &[u8]) -> bool {
     prefix.starts_with(&[0xFF, 0xFE]) || prefix.starts_with(&[0xFE, 0xFF])
 }
 
-fn extension(path: &Path) -> &str {
-    path.extension().and_then(|e| e.to_str()).unwrap_or("")
+fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn is_binary_magic(prefix: &[u8]) -> bool {
+    prefix.starts_with(&[0x7f, b'E', b'L', b'F'])
+        || prefix.starts_with(&[0xFE, 0xED, 0xFA, 0xCE])
+        || prefix.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
+        || prefix.starts_with(&[0xCE, 0xFA, 0xED, 0xFE])
+        || prefix.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
+        || prefix.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE])
+        || (prefix.len() >= 2 && prefix[0] == b'M' && prefix[1] == b'Z')
+        || prefix.starts_with(b"\x89PNG\r\n\x1a\n")
+        || prefix.starts_with(&[0xFF, 0xD8, 0xFF])
+        || prefix.starts_with(b"GIF87a")
+        || prefix.starts_with(b"GIF89a")
+        || prefix.starts_with(b"RIFF")
+        || prefix.starts_with(b"\0asm")
+        || prefix.starts_with(b"SQLite format 3\0")
+        || prefix.starts_with(b"!<arch>\n")
+}
+
+fn control_ratio(prefix: &[u8]) -> f32 {
+    let sample = &prefix[..prefix.len().min(8192)];
+    if sample.is_empty() {
+        return 0.0;
+    }
+    let bad = sample
+        .iter()
+        .filter(|b| **b < 0x20 && !matches!(**b, b'\t' | b'\n' | b'\r' | 0x0c))
+        .count();
+    bad as f32 / sample.len() as f32
+}
+
+/// Lockfiles, source maps, and minified names. Content checks are separate.
+pub fn generated_name(path: &Path) -> Option<&'static str> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    const LOCKS: &[&str] = &[
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "cargo.lock",
+        "poetry.lock",
+        "pipfile.lock",
+        "composer.lock",
+        "gemfile.lock",
+        "bun.lock",
+        "go.sum",
+    ];
+    if LOCKS.contains(&name.as_str()) {
+        return Some("lockfile");
+    }
+    if name.ends_with(".min.js") || name.ends_with(".min.css") || name.ends_with(".map") {
+        return Some("minified");
+    }
+    None
+}
+
+/// After the file has been read. `binary` is always a skip. Generated and
+/// minified skips are ignored when `include_generated` is set.
+pub fn text_problem(bytes: &[u8], include_generated: bool) -> Option<&'static str> {
+    let sample = &bytes[..bytes.len().min(8192)];
+    if bytes.contains(&0) && !has_utf16_bom(sample) {
+        return Some("binary");
+    }
+    if std::str::from_utf8(bytes).is_err() && !has_utf16_bom(sample) && control_ratio(sample) > 0.05
+    {
+        return Some("binary");
+    }
+    if include_generated {
+        return None;
+    }
+    let head = &bytes[..bytes.len().min(4096)];
+    let text = String::from_utf8_lossy(head).to_ascii_lowercase();
+    if text.contains("@generated")
+        || (text.contains("code generated") && text.contains("do not edit"))
+    {
+        return Some("generated");
+    }
+    let mut line_len = 0usize;
+    let mut lines = 0u64;
+    let mut total = 0u64;
+    for &byte in bytes {
+        if byte == b'\n' {
+            lines += 1;
+            total += line_len as u64;
+            line_len = 0;
+        } else {
+            line_len += 1;
+            if line_len > 100_000 {
+                return Some("minified");
+            }
+        }
+    }
+    if line_len > 0 {
+        lines += 1;
+        total += line_len as u64;
+    }
+    if lines > 0 && total / lines > 1_000 {
+        return Some("minified");
+    }
+    None
 }
 
 fn text_kind(ext: &str) -> DocType {
@@ -326,4 +442,31 @@ pub fn read_limited(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
         ));
     }
     std::fs::read(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extensions_are_case_insensitive() {
+        let dir = std::env::temp_dir().join(format!("kw-sniff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let epub = dir.join("Book.EPUB");
+        std::fs::write(&epub, b"not a zip").unwrap();
+        assert!(matches!(
+            detect(&epub),
+            Detected::Unsupported { detail: "epub" }
+        ));
+        let png = dir.join("pic.bin");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\nrest").unwrap();
+        assert!(matches!(
+            detect(&png),
+            Detected::Unsupported { detail: "binary" }
+        ));
+        assert_eq!(generated_name(Path::new("Cargo.LOCK")), Some("lockfile"));
+        assert!(text_problem(b"hello\n", false).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

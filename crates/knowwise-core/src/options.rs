@@ -80,6 +80,8 @@ pub struct UpdateOptions {
     pub cancel: CancellationToken,
     pub progress: Option<ProgressFn>,
     pub lock_failure: LockFailure,
+    /// Index minified, generated, and lockfiles that are skipped by default.
+    pub include_generated: bool,
 }
 
 impl std::fmt::Debug for UpdateOptions {
@@ -117,6 +119,7 @@ impl Default for UpdateOptions {
             cancel: CancellationToken::new(),
             progress: None,
             lock_failure: LockFailure::Error,
+            include_generated: false,
         }
     }
 }
@@ -140,6 +143,8 @@ pub(crate) struct SavedOptions {
     pub timeout_per_file_ms: u64,
     pub store_text: bool,
     pub memory_limit: u64,
+    #[serde(default)]
+    pub include_generated: bool,
 }
 
 impl Default for SavedOptions {
@@ -163,6 +168,7 @@ impl SavedOptions {
             timeout_per_file_ms: opts.timeout_per_file.as_millis().min(u64::MAX as u128) as u64,
             store_text: opts.store_text,
             memory_limit: opts.memory_limit,
+            include_generated: opts.include_generated,
         }
     }
 
@@ -181,6 +187,7 @@ impl SavedOptions {
         opts.timeout_per_file = Duration::from_millis(self.timeout_per_file_ms);
         opts.store_text = self.store_text;
         opts.memory_limit = self.memory_limit;
+        opts.include_generated = self.include_generated;
     }
 }
 
@@ -239,6 +246,14 @@ pub struct SearchRequest {
     pub no_auto_rebuild: bool,
     pub threads: usize,
     pub cancel: CancellationToken,
+    /// Only this language, such as `python` or `rust`.
+    pub lang: Option<String>,
+    /// `definition` keeps symbol chunks. `any` is the default.
+    pub kind: Option<String>,
+    /// Snippet window in source lines. `None` keeps the default of five.
+    pub context_lines: Option<u32>,
+    /// Multiply scores of test paths by 0.4. On by default.
+    pub demote_tests: bool,
 }
 
 impl SearchRequest {
@@ -259,6 +274,10 @@ impl SearchRequest {
             no_auto_rebuild: false,
             threads: default_threads(),
             cancel: CancellationToken::new(),
+            lang: None,
+            kind: None,
+            context_lines: None,
+            demote_tests: true,
         }
     }
 }
@@ -269,7 +288,15 @@ impl SearchRequest {
 pub enum CatRef {
     HitId(String),
     Path(String),
-    Located { path: String, spec: LocatorSpec },
+    Located {
+        path: String,
+        spec: LocatorSpec,
+    },
+    /// `path::Class.method`, resolved by the symbol scanner.
+    Symbol {
+        path: String,
+        symbol: String,
+    },
 }
 
 impl CatRef {
@@ -279,6 +306,14 @@ impl CatRef {
     pub fn parse(reference: &str) -> crate::Result<Self> {
         if reference.starts_with("h_") && reference.contains(':') {
             return Ok(CatRef::HitId(reference.to_string()));
+        }
+        if let Some((path, symbol)) = reference.split_once("::") {
+            if !path.is_empty() && !symbol.is_empty() && !symbol.contains('#') {
+                return Ok(CatRef::Symbol {
+                    path: path.to_string(),
+                    symbol: symbol.to_string(),
+                });
+            }
         }
         let Some((path, spec)) = reference.split_once('#') else {
             return Ok(CatRef::Path(reference.to_string()));
@@ -407,9 +442,13 @@ pub(crate) fn config_fingerprint(opts: &UpdateOptions) -> String {
         .unwrap_or_else(|| vec!["*"]);
     types.sort_unstable();
     let raw = format!(
-        "fmt={}|tok={}|min={}|max={}|comments={}|deletions={}|store={}|maxfile={}|mem={}|types={}",
+        "fmt={}|tok={}|code={}|path={}|route={}|scan={}|min={}|max={}|comments={}|deletions={}|store={}|maxfile={}|mem={}|types={}|generated={}",
         crate::INDEX_FORMAT,
         crate::TOKENIZER_ID,
+        crate::CODE_TOKENIZER_ID,
+        crate::PATH_TOKENIZER_ID,
+        crate::ROUTING_VERSION,
+        crate::SCANNER_VERSION,
         crate::CHUNK_MIN_TOKENS,
         crate::CHUNK_MAX_TOKENS,
         opts.include_comments as u8,
@@ -417,7 +456,8 @@ pub(crate) fn config_fingerprint(opts: &UpdateOptions) -> String {
         opts.store_text as u8,
         opts.max_file_size,
         opts.memory_limit,
-        types.join(",")
+        types.join(","),
+        opts.include_generated as u8
     );
     blake3::hash(raw.as_bytes()).to_hex().to_string()
 }

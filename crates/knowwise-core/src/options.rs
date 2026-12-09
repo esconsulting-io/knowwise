@@ -315,12 +315,12 @@ impl CatRef {
                 });
             }
         }
-        let Some((path, spec)) = reference.split_once('#') else {
+        let Some((path, spec)) = reference.rsplit_once('#') else {
             return Ok(CatRef::Path(reference.to_string()));
         };
-        let (kind, value) = spec.split_once('=').ok_or_else(|| {
-            crate::Error::invalid(format!("locator must look like page=1, got {spec}"))
-        })?;
+        let Some((kind, value)) = spec.split_once('=') else {
+            return Ok(CatRef::Path(reference.to_string()));
+        };
         let n: u32 = value
             .parse()
             .map_err(|_| crate::Error::invalid(format!("locator value is not a number: {spec}")))?;

@@ -190,6 +190,25 @@ fn a_file_that_starts_failing_loses_its_old_chunks() {
 }
 
 #[test]
+fn cat_accepts_hash_in_filename_with_or_without_a_locator() {
+    let root = temp_dir("cat-hash-path");
+    fs::write(
+        root.join("meeting #1.md"),
+        "# Meeting\n\nDecision about indexing.\n",
+    )
+    .unwrap();
+    let index = build(&root, UpdateOptions::default());
+
+    for reference in ["meeting #1.md", "meeting #1.md#line=3"] {
+        let result = index.cat(&CatRef::parse(reference).unwrap(), 0).unwrap();
+        assert_eq!(result.path, "meeting #1.md");
+        assert!(result.markdown.contains("Decision about indexing."));
+    }
+    drop(index);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn narrowed_locators_skip_blank_lines() {
     let root = temp_dir("lines");
     fs::write(root.join("g.txt"), "alpha\n\nbeta\n\ngamma\n").unwrap();

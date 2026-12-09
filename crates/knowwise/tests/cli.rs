@@ -46,6 +46,35 @@ fn run_stdin(args: &[&str], stdin: &str) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
+#[test]
+fn closed_stdout_keeps_command_exit_status_without_panicking() {
+    for (args, code) in [
+        (&["version"][..], 0),
+        (&["formats"][..], 0),
+        (&["--format", "text", "formats"][..], 0),
+        (&["completions", "bash"][..], 0),
+        (&["--format", "json", "unknown-command"][..], 2),
+        (
+            &["--format", "json", "search", "--limit", "0", "query"][..],
+            2,
+        ),
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let result = command()
+            .args(args)
+            .stdout(Stdio::from(writer))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(code), "{args:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+        if code == 0 {
+            assert!(stderr.is_empty(), "{args:?}: {stderr}");
+        }
+    }
+}
+
 fn schema(name: &str) -> serde_json::Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../schemas")

@@ -513,3 +513,27 @@ fn a_cancelled_update_is_exit_130() {
     assert_eq!(err.code(), 130);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn find_applies_symbol_kind_before_limiting_results() {
+    let root = temp_dir("find-kind");
+    for ordinal in 0..60 {
+        fs::write(
+            root.join(format!("widget_{ordinal}.py")),
+            "def Widget():\n    return None\n",
+        )
+        .unwrap();
+    }
+    fs::write(root.join("model.py"), "class Widget:\n    pass\n").unwrap();
+    let index = build(&root, UpdateOptions::default());
+
+    let found = index
+        .find_symbol("Widget", Some("CLASS"), Some("python"), &[])
+        .unwrap();
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!(found.hits[0].path, "model.py");
+    assert_eq!(found.hits[0].kind, "class");
+
+    drop(index);
+    fs::remove_dir_all(root).unwrap();
+}

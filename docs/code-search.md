@@ -1,6 +1,6 @@
 # Code search
 
-How KnowWise 0.4.0 indexes source code and other non-prose text, how it ranks a query, and what a hit contains. Extraction of PDF, Office, HTML, and Markdown is unchanged and is documented in [design.md](design.md). Upgrading an old index is [migration-0.4.md](migration-0.4.md).
+How KnowWise 0.4.0 indexes source code and other non-prose text, how it ranks a query, and what a hit contains. Extraction of PDF, Office, HTML, and Markdown is unchanged and is documented in [design.md](design.md). Upgrading an old index is [migration-0.4.md](migration-0.4.md). The recorded choices, including the accepted localization score, are in [decisions.md](decisions.md).
 
 KnowWise stays one Rust binary on tantivy. Keyword search only: no embeddings, no network, no model. Literal strings and regular expressions are ripgrep's job. The README and the MCP tool descriptions say so.
 

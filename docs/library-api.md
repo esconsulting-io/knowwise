@@ -2,7 +2,7 @@
 
 This is the public API. The CLI and the MCP server use these entry points and nothing else. cargo-semver-checks compares it with `main`.
 
-Output types and request enums are `#[non_exhaustive]`, so fields and variants can be added in minor releases. Read their fields; do not build them with struct literals, and give `match` a wildcard arm. Option structs (`UpdateOptions`, `SearchRequest`, `IndexOptions`, `RefreshOptions`, `ExtractOptions`) stay exhaustive so `..Default::default()` keeps working; a new field in one of them is a minor-version bump. See [CHANGELOG.md](../CHANGELOG.md) for what changed between releases.
+Output types and request enums are `#[non_exhaustive]`, so fields and variants can be added in minor releases. Read their fields; do not build them with struct literals, and give `match` a wildcard arm. Option structs (`UpdateOptions`, `SearchRequest`, `IndexOptions`, `RefreshOptions`, `ExtractOptions`) stay exhaustive so `..Default::default()` keeps working; a new field in one of them is a minor-version bump. While the version is 0.x, that bump is the minor number: 0.3.0 to 0.4.0. `cargo semver-checks` compares this crate with `origin/main` and allows the 0.4.0 breaks because of that bump. See [CHANGELOG.md](../CHANGELOG.md) for what changed between releases.
 
 ```rust
 let index = knowwise_core::Index::create(root, knowwise_core::IndexOptions::default())?;
@@ -17,7 +17,7 @@ let document = knowwise_core::extract(path, &knowwise_core::ExtractOptions::defa
 let confined = index.extract_file("notes/agreement.pdf")?; // refuses paths outside the root
 let opts = index.saved_options(); // the options the index was last built with
 let markdown = knowwise_core::to_markdown(&document);
-let found = index.find_symbol(&knowwise_core::FindSymbolRequest::new("Query.add_q"))?;
+let found = index.find_symbol("Query.add_q", None, Some("python"), &[])?;
 let outline = index.outline("src/lib.rs")?;
 let route = index.explain_route("src/lib.rs")?;
 let formats = knowwise_core::FormatRegistry::default();

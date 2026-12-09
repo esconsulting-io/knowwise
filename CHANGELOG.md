@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 KnowWise 0.4.0. The index format is 4. An index from 0.3.0 or earlier is not rebuilt automatically. See [docs/migration-0.4.md](docs/migration-0.4.md). This version is not tagged and is not a GitHub release.
 
+On SWE-bench Lite localization (274 instances) file Acc@5 is 64.60 and function Acc@10 is 39.78. The original target of 72 was missed. That 64.60 result was accepted on 2026-12-09. See [docs/benchmark.md](docs/benchmark.md) and [docs/decisions.md](docs/decisions.md).
+
 ### Added
 
 - Code analyzer `code-v1`: whole identifiers and their parts, no stemming, so `AddTranslateOp` and `get prim at path` match.

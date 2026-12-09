@@ -8,8 +8,9 @@ use std::fmt::Write;
 use std::path::Path;
 
 use knowwise_core::{
-    CatResult, Document, FileOutcome, FormatsReport, FreshnessReport, Hit, Locator, PageHint,
-    SearchResponse, StatusReport, TypeCount, UpdateReport,
+    CatResult, Document, FileOutcome, FindSymbolResponse, FormatsReport, FreshnessReport, Hit,
+    Locator, OutlineReport, PageHint, RouteReport, SearchResponse, StatusReport, TypeCount,
+    UpdateReport,
 };
 
 use super::OutFormat;
@@ -111,12 +112,90 @@ fn emit_rendered(text: &str) {
     }
 }
 
+fn hit_label(hit: &Hit) -> String {
+    match &hit.symbol {
+        Some(symbol) => {
+            let kind = hit.kind.as_deref().unwrap_or("");
+            let (start, end) = match &hit.locator {
+                Locator::Code {
+                    line_start,
+                    line_end,
+                    ..
+                }
+                | Locator::Text {
+                    line_start,
+                    line_end,
+                } => (*line_start, *line_end),
+                _ => (hit.text_lines.start, hit.text_lines.end),
+            };
+            format!("{}:{start}-{end} {kind} {symbol}", hit.path)
+        }
+        None => hit.path.clone(),
+    }
+}
+
+pub(crate) fn emit_find(response: &FindSymbolResponse, format: OutFormat) {
+    match format {
+        OutFormat::Json | OutFormat::Jsonl => emit_json(response),
+        _ => {
+            let mut out = String::new();
+            for hit in &response.hits {
+                let _ = writeln!(
+                    out,
+                    "{:.3}\t{}:{}-{}\t{}\t{}",
+                    hit.score,
+                    one_line(&hit.path),
+                    hit.line_start,
+                    hit.line_end,
+                    one_line(&hit.kind),
+                    one_line(&hit.symbol)
+                );
+            }
+            emit_rendered(&out);
+        }
+    }
+}
+
+pub(crate) fn emit_outline(report: &OutlineReport, format: OutFormat) {
+    match format {
+        OutFormat::Json | OutFormat::Jsonl => emit_json(report),
+        _ => {
+            let mut out = String::new();
+            for sym in &report.symbols {
+                let _ = writeln!(
+                    out,
+                    "{}:{}\t{}\t{}",
+                    sym.line_start,
+                    sym.line_end,
+                    one_line(&sym.kind),
+                    one_line(&sym.symbol)
+                );
+            }
+            emit_rendered(&out);
+        }
+    }
+}
+
+pub(crate) fn emit_route(report: &RouteReport, format: OutFormat) {
+    match format {
+        OutFormat::Json | OutFormat::Jsonl => emit_json(report),
+        _ => emit_rendered(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            report.class,
+            report.chunker,
+            report.analyzer,
+            report.language.as_deref().unwrap_or(""),
+            report.why
+        )),
+    }
+}
+
 fn search_human(response: &SearchResponse) -> String {
     let mut out = String::new();
     for hit in &response.hits {
         // One score line and one snippet line. Tabs and breaks in the
         // path or snippet would add a third line or an extra column.
-        let _ = writeln!(out, "{:.3}\t{}", hit.score, one_line(&hit.path));
+        let _ = writeln!(out, "{:.3}\t{}", hit.score, one_line(&hit_label(hit)));
         let _ = writeln!(out, "  {}", one_line(&hit.snippet));
     }
     out
@@ -509,6 +588,20 @@ fn formats_human(report: &FormatsReport) -> String {
             status_w = status_w,
         );
     }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "routing");
+    let _ = writeln!(
+        out,
+        "  prose  txt, md, markdown, mdx, rst, adoc, org, html, htm, xhtml, pdf, docx, docm, pptx, pptm"
+    );
+    let _ = writeln!(
+        out,
+        "  prose  README, LICENSE, COPYING, NOTICE, AUTHORS, CHANGELOG, CONTRIBUTING"
+    );
+    let _ = writeln!(
+        out,
+        "  code   every other text file, including logs, json, yaml, toml, csv, and tsv"
+    );
     let ignores = &report.default_ignores;
     let _ = writeln!(out);
     let _ = writeln!(out, "ignores");
@@ -542,6 +635,18 @@ fn formats_text(report: &FormatsReport) -> String {
     for secret in ignores.secret_patterns {
         let _ = writeln!(out, "ignore\tsecret\t{secret}");
     }
+    let _ = writeln!(
+        out,
+        "route\tprose\textensions\ttxt,md,markdown,mdx,rst,adoc,org,html,htm,xhtml,pdf,docx,docm,pptx,pptm"
+    );
+    let _ = writeln!(
+        out,
+        "route\tprose\tnames\tREADME,LICENSE,COPYING,NOTICE,AUTHORS,CHANGELOG,CONTRIBUTING"
+    );
+    let _ = writeln!(
+        out,
+        "route\tcode\tother text, including logs, json, yaml, toml, csv, and tsv"
+    );
     let _ = writeln!(out, "ignore\tnote\t{}", one_line(ignores.keynote_exception));
     out
 }
@@ -675,6 +780,22 @@ fn locator_text(locator: &Locator) -> String {
             line_start,
             line_end,
         } => line_span(*line_start, *line_end),
+        Locator::Code {
+            line_start,
+            line_end,
+            symbol_path,
+            kind_name,
+            ..
+        } => {
+            let span = line_span(*line_start, *line_end);
+            if symbol_path.is_empty() {
+                span
+            } else if kind_name.is_empty() {
+                format!("{span} {symbol_path}")
+            } else {
+                format!("{span} {kind_name} {symbol_path}")
+            }
+        }
         Locator::Markdown {
             line_start,
             line_end,

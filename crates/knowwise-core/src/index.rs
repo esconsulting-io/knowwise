@@ -3,14 +3,15 @@
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use tantivy::collector::TopDocs;
 use tantivy::query::{
-    BooleanQuery, BoostQuery, ConstScoreQuery, Occur, Query, TermQuery, TermSetQuery,
+    BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, Occur, PhraseQuery, Query,
+    TermQuery, TermSetQuery,
 };
 use tantivy::schema::{
     IndexRecordOption, NumericOptions, Schema, TextFieldIndexing, TextOptions, Value, FAST,
@@ -18,7 +19,8 @@ use tantivy::schema::{
 };
 use tantivy::{IndexReader, IndexWriter, TantivyDocument, Term};
 
-use crate::chunk::{chunk_document, narrow_locator};
+use crate::chunk::narrow_locator;
+use crate::codechunk;
 use crate::discover::{self, Candidate};
 use crate::error::{Error, Result};
 use crate::extract::{self, Extraction};
@@ -50,6 +52,16 @@ struct Fields {
     best_effort: tantivy::schema::Field,
     content_hash: tantivy::schema::Field,
     line_map: tantivy::schema::Field,
+    code: tantivy::schema::Field,
+    symbol: tantivy::schema::Field,
+    parent: tantivy::schema::Field,
+    filename: tantivy::schema::Field,
+    lang: tantivy::schema::Field,
+    kind: tantivy::schema::Field,
+    doc_class: tantivy::schema::Field,
+    symbol_path: tantivy::schema::Field,
+    signature: tantivy::schema::Field,
+    is_def: tantivy::schema::Field,
 }
 
 /// A KnowWise index. `Send + Sync`. The CLI and MCP server share one.
@@ -80,9 +92,13 @@ pub struct Index {
     tantivy: Mutex<Option<tantivy::Index>>,
     reader: Mutex<Option<IndexReader>>,
     fields: Fields,
-    /// The on-disk index is an older format or tokenizer. Its tantivy data is
-    /// not opened; the next `update` rebuilds it.
+    /// The on-disk index is an older tokenizer inside the current format. Its
+    /// tantivy data is not opened; the next `update` rebuilds it.
     needs_rebuild: AtomicBool,
+    /// Non-zero when the index was written by a KnowWise older than format 4.
+    /// `up` refuses it until `--rebuild`. A fingerprint change inside format 4
+    /// does not set this.
+    legacy_format: AtomicU32,
 }
 
 impl Index {
@@ -168,8 +184,14 @@ impl Index {
         }
         let fields = fields_of(build_schema());
         if version.format != INDEX_FORMAT || version.tokenizer != TOKENIZER_ID {
-            // Older or unknown format: leave it closed. `update` rebuilds it,
-            // and search reports it as incompatible until then.
+            // Leave it closed. Format 4 tokenizer drift still auto-rebuilds.
+            // An older format does not: `update` returns the migration error
+            // until the caller passes `--rebuild`.
+            let legacy = if version.format < INDEX_FORMAT {
+                version.format
+            } else {
+                0
+            };
             return Ok(Self {
                 root,
                 index_dir,
@@ -177,6 +199,7 @@ impl Index {
                 reader: Mutex::new(None),
                 fields,
                 needs_rebuild: AtomicBool::new(true),
+                legacy_format: AtomicU32::new(legacy),
             });
         }
         let tantivy_dir = index_dir.join("tantivy");
@@ -200,6 +223,7 @@ impl Index {
             reader: Mutex::new(Some(reader)),
             fields,
             needs_rebuild: AtomicBool::new(false),
+            legacy_format: AtomicU32::new(0),
         })
     }
 
@@ -216,6 +240,10 @@ impl Index {
     }
 
     fn incompatible_until_rebuilt(&self) -> Result<()> {
+        let legacy = self.legacy_format.load(Ordering::SeqCst);
+        if legacy != 0 {
+            return Err(old_index_message(&self.index_dir, &self.root, legacy));
+        }
         if self.needs_rebuild.load(Ordering::SeqCst) {
             return Err(Error::IncompatibleIndex {
                 reason: "the index was written by an older KnowWise and must be rebuilt".into(),
@@ -267,6 +295,13 @@ impl Index {
             return Err(Error::IncompatibleIndex {
                 reason: format!("index format {} is newer than this build", version.format),
             });
+        }
+        if version.format < INDEX_FORMAT && !opts.rebuild {
+            return Err(old_index_message(
+                &self.index_dir,
+                &self.root,
+                version.format,
+            ));
         }
         let old_format = version.format != INDEX_FORMAT
             || version.tokenizer != TOKENIZER_ID
@@ -433,6 +468,7 @@ impl Index {
                                 chunks: 0,
                                 best_effort: false,
                                 title: String::new(),
+                                doc_class: String::new(),
                             },
                         );
                     }
@@ -752,6 +788,7 @@ impl Index {
             CatRef::Located { path, spec } => {
                 self.cat_path(&manifest, path, Some(*spec), context, None)
             }
+            CatRef::Symbol { path, symbol } => self.cat_symbol(&manifest, path, symbol, context),
         }
     }
 
@@ -761,6 +798,7 @@ impl Index {
         let version = store::read_version(&self.index_dir)?;
         let last = store::read_last_run(&self.index_dir);
         let mut by_type = std::collections::BTreeMap::new();
+        let mut by_class = std::collections::BTreeMap::new();
         let mut chunks = 0u64;
         let mut documents = 0u64;
         for meta in manifest.docs.values() {
@@ -769,6 +807,9 @@ impl Index {
             }
             documents += 1;
             *by_type.entry(meta.doc_type.clone()).or_insert(0) += 1;
+            if !meta.doc_class.is_empty() {
+                *by_class.entry(meta.doc_class.clone()).or_insert(0) += 1;
+            }
             chunks += meta.chunks as u64;
         }
         let mut skip_counts = std::collections::BTreeMap::new();
@@ -793,6 +834,11 @@ impl Index {
             last_run: last,
             skip_counts,
             freshness,
+            by_class: if by_class.is_empty() {
+                None
+            } else {
+                Some(by_class)
+            },
         })
     }
 
@@ -832,12 +878,10 @@ impl Index {
         request: &SearchRequest,
         manifest: &Manifest,
     ) -> Result<(Vec<String>, Vec<Hit>, u64)> {
-        let index = self.current_index()?;
-        let terms = tokenize::analyze(&index, TOKENIZER_ID, &request.query);
-        if terms.is_empty() {
+        let (clauses, terms) = tokenize::plan_query(&request.query);
+        if clauses.is_empty() {
             return Ok((terms, Vec::new(), 0));
         }
-        let path_terms = tokenize::analyze(&index, "path_v1", &request.query);
         let by_id: HashMap<&str, (&String, &DocMeta)> = manifest
             .docs
             .iter()
@@ -870,7 +914,7 @@ impl Index {
             }
             Some(allowed)
         };
-        let query = build_query(&self.fields, &terms, &path_terms, filter);
+        let query = build_query(&self.fields, &clauses, filter, request);
         let searcher = self.current_reader()?.searcher();
         let top = searcher
             .search(&query, &TopDocs::with_limit(HIT_CAP).order_by_score())
@@ -898,6 +942,10 @@ impl Index {
                 || str_at(&cols.content_hash, addr.doc_id) != meta.content_hash
             {
                 continue;
+            }
+            let mut score = score;
+            if request.demote_tests && is_test_path(path) {
+                score *= 0.4;
             }
             rows.push(HitCandidate {
                 score,
@@ -941,7 +989,8 @@ impl Index {
                 chunk_text.split('\n').collect()
             };
             let term_hits = line_term_hits(&lines, &terms);
-            let (ws, we) = crate::chunk::best_line_window(&lines, &term_hits, 5);
+            let window_lines = request.context_lines.unwrap_or(5).max(1) as usize;
+            let (ws, we) = crate::chunk::best_line_window(&lines, &term_hits, window_lines);
             let window_start = text_line_start.saturating_add(ws as u32 - 1);
             let window_end = text_line_start
                 .saturating_add(we as u32 - 1)
@@ -952,6 +1001,12 @@ impl Index {
             let (snippet, highlights) =
                 snippet_and_highlights(&chunk_text, &terms, request.snippet);
             let others = counts.get(row.path).copied().unwrap_or(1).saturating_sub(1);
+            let symbol_path = text_of(&doc, self.fields.symbol_path);
+            let kind = text_of(&doc, self.fields.kind);
+            let language = text_of(&doc, self.fields.lang);
+            let signature = text_of(&doc, self.fields.signature);
+            let symbol = (!symbol_path.is_empty()).then_some(symbol_path);
+            let symbol_source = symbol.as_ref().map(|_| "scanner".to_string());
             hits.push(Hit {
                 rank: (start + i + 1) as u32,
                 hit_id: hit_id(&row.meta.doc_id, row.chunk_ord),
@@ -968,9 +1023,16 @@ impl Index {
                 snippet,
                 highlights,
                 more_hits_in_doc: others,
-                explain: request
-                    .explain
-                    .then(|| format!("bm25 terms={terms:?} boosts body=1 title=2 path=0.5")),
+                explain: request.explain.then(|| {
+                    format!(
+                        "bm25 terms={terms:?} prose body=1 title=2 path=0.5; code symbol=5 filename=5"
+                    )
+                }),
+                symbol,
+                kind: (!kind.is_empty()).then_some(kind),
+                language: (!language.is_empty()).then_some(language),
+                signature: (!signature.is_empty()).then_some(signature),
+                symbol_source,
             });
         }
         Ok((terms, hits, total))
@@ -1007,7 +1069,7 @@ impl Index {
             .get(path)
             .ok_or_else(|| Error::invalid(format!("path is not in the index: {path}")))?;
         let document = store::load_document(&self.index_dir, &meta.content_hash)?;
-        let (_text, chunks) = chunk_document(&document.blocks, &document.title);
+        let (_class, _lang, chunks) = codechunk::index_chunks(path, &document);
         let chunk = if let Some(ord) = ordinal {
             chunks.into_iter().find(|c| c.ordinal == ord)
         } else if let Some(spec) = spec {
@@ -1074,8 +1136,12 @@ impl Index {
             writer.commit().map_err(tv)?;
         }
         let ids = index.searchable_segment_ids().map_err(tv)?;
+        // A background log-merge can retire a segment between the id list and
+        // this call. That is not a failed index; search is correct either way.
         if ids.len() > 1 && (full_merge || ids.len() > MAX_SEGMENTS) {
-            writer.merge(&ids).wait().map_err(tv)?;
+            if let Err(err) = writer.merge(&ids).wait() {
+                tracing::warn!("segment merge skipped: {err}");
+            }
         }
         writer.wait_merging_threads().map_err(tv)?;
         Ok(committed)
@@ -1095,6 +1161,11 @@ impl Index {
         *self.tantivy.lock().unwrap() = Some(index);
         *self.reader.lock().unwrap() = Some(reader);
         self.needs_rebuild.store(false, Ordering::SeqCst);
+        self.legacy_format.store(0, Ordering::SeqCst);
+        let text_dir = self.index_dir.join("text");
+        if text_dir.exists() {
+            let _ = std::fs::remove_dir_all(&text_dir);
+        }
         store::store_manifest(&self.index_dir, &Manifest::default())?;
         store::write_version(&self.index_dir, opts)?;
         store::write_root_json(&self.index_dir, &self.root)?;
@@ -1106,6 +1177,180 @@ impl Index {
             reader.reload().map_err(tv)?;
         }
         Ok(())
+    }
+
+    /// Definitions whose symbol path contains `name`, from the symbol field.
+    pub fn find_symbol(
+        &self,
+        name: &str,
+        kind: Option<&str>,
+        lang: Option<&str>,
+        paths: &[String],
+    ) -> Result<FindSymbolResponse> {
+        self.incompatible_until_rebuilt()?;
+        let mut request = SearchRequest::new(name);
+        request.limit = 50;
+        request.offset = 0;
+        request.kind = Some("definition".into());
+        request.lang = lang.map(str::to_string);
+        request.path_globs = paths.to_vec();
+        request.refresh = RefreshMode::Disabled;
+        request.demote_tests = false;
+        let response = self.search(&request)?;
+        let needle = name.to_ascii_lowercase();
+        let mut hits = Vec::new();
+        for hit in response.hits {
+            let Some(symbol) = hit.symbol else {
+                continue;
+            };
+            if let Some(kind) = kind {
+                if !hit.kind.as_deref().unwrap_or("").eq_ignore_ascii_case(kind) {
+                    continue;
+                }
+            }
+            let partial = !needle.contains(' ')
+                && !symbol.to_ascii_lowercase().contains(&needle)
+                && !symbol
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("")
+                    .eq_ignore_ascii_case(name);
+            if partial {
+                continue;
+            }
+            let (line_start, line_end) = match &hit.locator {
+                Locator::Code {
+                    line_start,
+                    line_end,
+                    ..
+                }
+                | Locator::Text {
+                    line_start,
+                    line_end,
+                } => (*line_start, *line_end),
+                other => {
+                    let text = other.line_span_fallback();
+                    (text.0, text.1)
+                }
+            };
+            hits.push(SymbolHit {
+                path: hit.path,
+                symbol,
+                kind: hit.kind.unwrap_or_default(),
+                language: hit.language.unwrap_or_default(),
+                signature: hit.signature.unwrap_or_default(),
+                line_start,
+                line_end,
+                parent: None,
+                score: hit.score,
+            });
+        }
+        Ok(FindSymbolResponse {
+            schema: FIND_SCHEMA.to_string(),
+            name: name.to_string(),
+            hits,
+        })
+    }
+
+    /// Symbols in one file, from a fresh scanner pass over the file bytes.
+    pub fn outline(&self, path: &str) -> Result<OutlineReport> {
+        self.incompatible_until_rebuilt()?;
+        let opts = self.saved_options();
+        let target = discover::confine_path(&self.root, &self.index_dir, path, &opts)?;
+        let bytes = std::fs::read(&target)?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let language = crate::route::language_hint(Path::new(path)).map(str::to_string);
+        let symbols = crate::symbols::scan(&text, language.as_deref());
+        Ok(OutlineReport {
+            schema: OUTLINE_SCHEMA.to_string(),
+            path: path.to_string(),
+            language,
+            symbol_source: "scanner".into(),
+            symbols: symbols
+                .into_iter()
+                .map(|sym| OutlineSymbol {
+                    name: sym.name,
+                    symbol: sym.path,
+                    kind: sym.kind,
+                    line_start: sym.line_start,
+                    line_end: sym.line_end,
+                    signature: sym.signature,
+                    parent: sym.parent,
+                })
+                .collect(),
+        })
+    }
+
+    /// Why a path would be indexed as prose or code.
+    pub fn explain_route(&self, path: &str) -> Result<RouteReport> {
+        let opts = self.saved_options();
+        let target = discover::confine_path(&self.root, &self.index_dir, path, &opts)?;
+        let detected = sniff::detect(&target);
+        let route = crate::route::explain(Path::new(path), &detected);
+        Ok(RouteReport {
+            schema: ROUTE_SCHEMA.to_string(),
+            path: path.to_string(),
+            class: route.class.as_str().to_string(),
+            language: route.language,
+            chunker: route.chunker.to_string(),
+            analyzer: route.analyzer.to_string(),
+            why: route.why,
+        })
+    }
+
+    fn cat_symbol(
+        &self,
+        manifest: &Manifest,
+        path: &str,
+        symbol: &str,
+        context: u32,
+    ) -> Result<CatResult> {
+        let report = self.outline(path)?;
+        let found = report.symbols.iter().find(|sym| {
+            sym.symbol.eq_ignore_ascii_case(symbol)
+                || sym
+                    .symbol
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(symbol))
+        });
+        let Some(found) = found else {
+            return Err(Error::invalid(format!("no symbol `{symbol}` in {path}")));
+        };
+        self.cat_path(
+            manifest,
+            path,
+            Some(LocatorSpec::Line(found.line_start)),
+            context,
+            None,
+        )
+    }
+}
+
+trait LineSpanFallback {
+    fn line_span_fallback(&self) -> (u32, u32);
+}
+
+impl LineSpanFallback for Locator {
+    fn line_span_fallback(&self) -> (u32, u32) {
+        match self {
+            Locator::Markdown {
+                line_start,
+                line_end,
+                ..
+            }
+            | Locator::Html {
+                line_start,
+                line_end,
+                ..
+            }
+            | Locator::Pdf {
+                line_start,
+                line_end,
+                ..
+            } => (*line_start, *line_end),
+            _ => (1, 1),
+        }
     }
 }
 
@@ -1195,6 +1440,9 @@ fn prepare_file(
         }
     };
     let detected = sniff::detect(&cand.abs_path);
+    if let Some(reason) = skip_generated(cand, opts, &detected) {
+        return Err(reason);
+    }
     if let Some(filter) = &opts.types {
         if let Some(kind) = detected_type(&detected) {
             if !filter.contains(&kind) {
@@ -1271,7 +1519,7 @@ fn finish_prepared(
     reason: ReasonCode,
     detail: Option<String>,
 ) -> Prepared {
-    let (_text, chunks) = chunk_document(&document.blocks, &document.title);
+    let (class, lang, chunks) = codechunk::index_chunks(&cand.rel_path, &document);
     let fields = schema_fields();
     let mut chunk_docs = Vec::new();
     for chunk in &chunks {
@@ -1279,6 +1527,24 @@ fn finish_prepared(
         doc.add_text(fields.body, &chunk.text);
         doc.add_text(fields.title, &chunk.title);
         doc.add_text(fields.path, &cand.rel_path);
+        if class == crate::route::DocClass::Code {
+            doc.add_text(fields.code, &chunk.text);
+            doc.add_text(fields.filename, &cand.rel_path);
+        }
+        if !chunk.symbol_path.is_empty() {
+            doc.add_text(fields.symbol, &chunk.symbol_path);
+            doc.add_u64(fields.is_def, 1);
+        } else {
+            doc.add_u64(fields.is_def, 0);
+        }
+        if !chunk.parent.is_empty() {
+            doc.add_text(fields.parent, &chunk.parent);
+        }
+        doc.add_text(fields.lang, lang.as_deref().unwrap_or(""));
+        doc.add_text(fields.kind, &chunk.kind);
+        doc.add_text(fields.doc_class, class.as_str());
+        doc.add_text(fields.symbol_path, &chunk.symbol_path);
+        doc.add_text(fields.signature, &chunk.signature);
         doc.add_text(fields.doc_id, &doc_id);
         doc.add_text(fields.content_hash, &hash);
         doc.add_text(fields.doc_type, document.doc_type.as_str());
@@ -1317,6 +1583,7 @@ fn finish_prepared(
             chunks: chunks_n,
             best_effort: document.best_effort,
             title: document.title.clone(),
+            doc_class: class.as_str().to_string(),
         },
         chunks: chunks_n,
         reason,
@@ -1392,29 +1659,49 @@ fn build_schema() -> Schema {
             .set_index_option(IndexRecordOption::WithFreqsAndPositions),
     );
     let stored_text = indexed.clone().set_stored();
+    let code_indexed = TextOptions::default().set_indexing_options(
+        TextFieldIndexing::default()
+            .set_tokenizer(CODE_TOKENIZER_ID)
+            .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+    );
+    let symbol_indexed = TextOptions::default().set_indexing_options(
+        TextFieldIndexing::default()
+            .set_tokenizer(CODE_TOKENIZER_ID)
+            .set_index_option(IndexRecordOption::WithFreqs),
+    );
     let path_opts = TextOptions::default()
         .set_indexing_options(
             TextFieldIndexing::default()
-                .set_tokenizer("path_v1")
+                .set_tokenizer(PATH_TOKENIZER_ID)
                 .set_index_option(IndexRecordOption::WithFreqs),
         )
         .set_stored();
     builder.add_text_field("body", indexed);
     builder.add_text_field("title", stored_text.clone());
-    builder.add_text_field("path", path_opts);
+    builder.add_text_field("path", path_opts.clone());
+    builder.add_text_field("code", code_indexed);
+    builder.add_text_field("symbol", symbol_indexed.clone());
+    builder.add_text_field("parent", symbol_indexed);
+    builder.add_text_field("filename", path_opts);
     builder.add_text_field("doc_id", STRING | STORED | FAST);
     builder.add_text_field("content_hash", STRING | STORED | FAST);
     builder.add_text_field("doc_type", STRING | STORED);
     builder.add_text_field("chunk_text", STORED);
     builder.add_text_field("locator", STORED);
     builder.add_text_field("line_map", STORED);
+    builder.add_text_field("lang", STRING | STORED);
+    builder.add_text_field("kind", STRING | STORED);
+    builder.add_text_field("doc_class", STRING | STORED);
+    builder.add_text_field("symbol_path", STRING | STORED);
+    builder.add_text_field("signature", STORED);
     let number = NumericOptions::default().set_stored().set_indexed();
     builder.add_u64_field("chunk_ord", number.clone().set_fast());
     builder.add_u64_field("text_line_start", number.clone());
     builder.add_u64_field("text_line_end", number.clone());
     builder.add_u64_field("block_start", number.clone());
     builder.add_u64_field("block_end", number.clone());
-    builder.add_u64_field("best_effort", number);
+    builder.add_u64_field("best_effort", number.clone());
+    builder.add_u64_field("is_def", number.set_fast());
     let _ = INDEXED;
     builder.build()
 }
@@ -1440,54 +1727,201 @@ fn fields_of_checked(schema: &Schema) -> Option<Fields> {
         best_effort: schema.get_field("best_effort").ok()?,
         content_hash: schema.get_field("content_hash").ok()?,
         line_map: schema.get_field("line_map").ok()?,
+        code: schema.get_field("code").ok()?,
+        symbol: schema.get_field("symbol").ok()?,
+        parent: schema.get_field("parent").ok()?,
+        filename: schema.get_field("filename").ok()?,
+        lang: schema.get_field("lang").ok()?,
+        kind: schema.get_field("kind").ok()?,
+        doc_class: schema.get_field("doc_class").ok()?,
+        symbol_path: schema.get_field("symbol_path").ok()?,
+        signature: schema.get_field("signature").ok()?,
+        is_def: schema.get_field("is_def").ok()?,
     })
 }
 
 fn build_query(
     fields: &Fields,
-    terms: &[String],
-    path_terms: &[String],
+    clauses: &[tokenize::QueryClause],
     allowed_docs: Option<Vec<Term>>,
+    request: &SearchRequest,
 ) -> BooleanQuery {
-    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-    for term in terms {
-        let body = TermQuery::new(
-            Term::from_field_text(fields.body, term),
-            IndexRecordOption::WithFreqsAndPositions,
-        );
-        clauses.push((
-            Occur::Should,
-            Box::new(BoostQuery::new(Box::new(body), 1.0)),
-        ));
-        let title = TermQuery::new(
-            Term::from_field_text(fields.title, term),
-            IndexRecordOption::WithFreqs,
-        );
-        clauses.push((
-            Occur::Should,
-            Box::new(BoostQuery::new(Box::new(title), 2.0)),
-        ));
+    let mut prose: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    let mut code: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    for clause in clauses {
+        let boost = clause.boost;
+        for term in &clause.body_terms {
+            prose.push(should_term(fields.body, term, 1.0 * boost));
+            prose.push(should_term(fields.title, term, 2.0 * boost));
+        }
+        for term in &clause.path_terms {
+            prose.push(should_term(fields.path, term, 0.5 * boost));
+        }
+        for term in &clause.code_whole {
+            code.push(should_term(fields.code, term, 1.0 * boost));
+            code.push(should_term(fields.symbol, term, 5.0 * boost));
+            code.push(should_term(fields.filename, term, 5.0 * boost));
+        }
+        // Parts of one identifier have to appear together. A shared tail
+        // such as "marker" must not retrieve a different identifier.
+        if clause.code_parts.len() >= 2 {
+            code.push(should_all(fields.code, &clause.code_parts, 0.35 * boost));
+            code.push(should_all(fields.symbol, &clause.code_parts, 1.5 * boost));
+            code.push(should_all(fields.parent, &clause.code_parts, 1.5 * boost));
+        } else {
+            for term in &clause.code_parts {
+                code.push(should_term(fields.code, term, 0.35 * boost));
+                code.push(should_term(fields.symbol, term, 1.5 * boost));
+                code.push(should_term(fields.parent, term, 1.5 * boost));
+            }
+        }
+        if clause.phrase.len() >= 2 {
+            let terms: Vec<Term> = clause
+                .phrase
+                .iter()
+                .map(|term| Term::from_field_text(fields.code, term))
+                .collect();
+            code.push((
+                Occur::Should,
+                Box::new(BoostQuery::new(
+                    Box::new(PhraseQuery::new(terms)),
+                    0.8 * boost,
+                )),
+            ));
+        }
     }
-    for term in path_terms {
-        let path = TermQuery::new(
-            Term::from_field_text(fields.path, term),
-            IndexRecordOption::WithFreqs,
-        );
-        clauses.push((
-            Occur::Should,
-            Box::new(BoostQuery::new(Box::new(path), 0.5)),
-        ));
-    }
-    let scoring = BooleanQuery::new(clauses);
-    let Some(allowed) = allowed_docs else {
-        return scoring;
+    let scoring: Box<dyn Query> = match (prose.is_empty(), code.is_empty()) {
+        (false, false) => Box::new(DisjunctionMaxQuery::with_tie_breaker(
+            vec![
+                Box::new(BooleanQuery::new(prose)),
+                Box::new(BooleanQuery::new(code)),
+            ],
+            0.1,
+        )),
+        (false, true) => Box::new(BooleanQuery::new(prose)),
+        (true, false) => Box::new(BooleanQuery::new(code)),
+        (true, true) => Box::new(BooleanQuery::new(Vec::new())),
     };
-    // The filter contributes no score, so BM25 values match an unfiltered search.
-    let filter = ConstScoreQuery::new(Box::new(TermSetQuery::new(allowed)), 0.0);
-    BooleanQuery::new(vec![
-        (Occur::Must, Box::new(scoring) as Box<dyn Query>),
-        (Occur::Must, Box::new(filter)),
-    ])
+    let mut must: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, scoring)];
+    if let Some(allowed) = allowed_docs {
+        let filter = ConstScoreQuery::new(Box::new(TermSetQuery::new(allowed)), 0.0);
+        must.push((Occur::Must, Box::new(filter)));
+    }
+    if let Some(lang) = &request.lang {
+        if !lang.is_empty() {
+            must.push((
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(fields.lang, lang),
+                    IndexRecordOption::Basic,
+                )),
+            ));
+        }
+    }
+    if request.kind.as_deref() == Some("definition") {
+        must.push((
+            Occur::Must,
+            Box::new(TermQuery::new(
+                Term::from_field_u64(fields.is_def, 1),
+                IndexRecordOption::Basic,
+            )),
+        ));
+    }
+    BooleanQuery::new(must)
+}
+
+fn should_all(
+    field: tantivy::schema::Field,
+    terms: &[String],
+    boost: f32,
+) -> (Occur, Box<dyn Query>) {
+    let must = terms
+        .iter()
+        .map(|term| {
+            let query = TermQuery::new(
+                Term::from_field_text(field, term),
+                IndexRecordOption::WithFreqs,
+            );
+            (Occur::Must, Box::new(query) as Box<dyn Query>)
+        })
+        .collect();
+    (
+        Occur::Should,
+        Box::new(BoostQuery::new(Box::new(BooleanQuery::new(must)), boost)),
+    )
+}
+
+fn should_term(field: tantivy::schema::Field, term: &str, boost: f32) -> (Occur, Box<dyn Query>) {
+    let query = TermQuery::new(
+        Term::from_field_text(field, term),
+        IndexRecordOption::WithFreqs,
+    );
+    (
+        Occur::Should,
+        Box::new(BoostQuery::new(Box::new(query), boost)),
+    )
+}
+
+fn old_index_message(index_dir: &Path, root: &Path, format: u32) -> Error {
+    Error::IncompatibleIndex {
+        reason: format!(
+            "index at {} was built by an older KnowWise (format {format}). Run: knowwise up --rebuild [{}]",
+            index_dir.display(),
+            root.display()
+        ),
+    }
+}
+
+fn is_test_path(path: &str) -> bool {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    if lower
+        .split('/')
+        .any(|part| matches!(part, "tests" | "test" | "__tests__" | "testing"))
+    {
+        return true;
+    }
+    let name = lower.rsplit('/').next().unwrap_or("");
+    name.starts_with("test_")
+        || name.ends_with("_test.py")
+        || name.ends_with("_test.go")
+        || name.ends_with("_test.rs")
+        || name.ends_with(".test.js")
+        || name.ends_with(".spec.js")
+        || name.ends_with(".spec.ts")
+        || name.ends_with("_spec.rb")
+}
+
+fn skip_generated(cand: &Candidate, opts: &UpdateOptions, detected: &Detected) -> Option<FileFail> {
+    if !matches!(detected, Detected::Text(_)) {
+        return None;
+    }
+    if !opts.include_generated {
+        if let Some(why) = sniff::generated_name(&cand.abs_path) {
+            return Some(FileFail {
+                reason: ReasonCode::Generated,
+                detail: Some(why.into()),
+                doc_type: detected_type(detected).map(|t| t.as_str().to_string()),
+                content_hash: None,
+            });
+        }
+    }
+    let meta = std::fs::metadata(&cand.abs_path).ok()?;
+    if meta.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(&cand.abs_path).ok()?;
+    let why = sniff::text_problem(&bytes, opts.include_generated)?;
+    let reason = if why == "binary" {
+        ReasonCode::Unsupported
+    } else {
+        ReasonCode::Generated
+    };
+    Some(FileFail {
+        reason,
+        detail: Some(why.into()),
+        doc_type: detected_type(detected).map(|t| t.as_str().to_string()),
+        content_hash: None,
+    })
 }
 
 fn text_of(doc: &TantivyDocument, field: tantivy::schema::Field) -> String {
@@ -1622,6 +2056,11 @@ fn locator_matches(locator: &Locator, spec: LocatorSpec) -> bool {
         )
         | (
             Locator::Html {
+                line_start,
+                line_end,
+                ..
+            }
+            | Locator::Code {
                 line_start,
                 line_end,
                 ..

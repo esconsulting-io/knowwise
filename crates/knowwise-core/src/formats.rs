@@ -26,6 +26,27 @@ pub const DEFAULT_DIRECTORIES: &[&str] = &[
     "target/",
     ".venv/",
     "__pycache__/",
+    "vendor/",
+    "dist/",
+    "build/",
+];
+
+/// Extensions that stay on the English stemmer. Everything else that is text
+/// is code-class. Compared after the extension is lowercased, without a dot.
+pub const PROSE_EXTENSIONS: &[&str] = &[
+    "txt", "md", "markdown", "mdx", "rst", "adoc", "org", "html", "htm", "xhtml", "pdf", "docx",
+    "docm", "pptx", "pptm",
+];
+
+/// Extensionless filenames that stay on the English stemmer.
+pub const PROSE_NAMES: &[&str] = &[
+    "readme",
+    "license",
+    "copying",
+    "notice",
+    "authors",
+    "changelog",
+    "contributing",
 ];
 
 pub const JUNK_FILES: &[&str] = &[".DS_Store"];

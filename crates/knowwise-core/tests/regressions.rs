@@ -226,7 +226,7 @@ fn small_blocks_pack_up_to_512_tokens() {
 }
 
 #[test]
-fn an_older_format_is_rebuilt_by_up_not_refused() {
+fn an_older_format_requires_an_explicit_rebuild() {
     let root = temp_dir("oldfmt");
     fs::write(root.join("a.txt"), "heron facts\n").unwrap();
     drop(build(&root, UpdateOptions::default()));
@@ -242,11 +242,23 @@ fn an_older_format_is_rebuilt_by_up_not_refused() {
     let index = Index::open(IndexLocation::Dir(root.join(".knowwise"))).unwrap();
     let mut request = SearchRequest::new("heron");
     request.refresh = RefreshMode::Disabled;
-    assert!(matches!(
-        index.search(&request),
-        Err(Error::IncompatibleIndex { .. })
-    ));
-    let report = index.update(&UpdateOptions::default()).unwrap();
+    let err = index.search(&request).unwrap_err();
+    match err {
+        Error::IncompatibleIndex { reason } => {
+            assert!(reason.contains("older KnowWise"), "{reason}");
+            assert!(reason.contains("format 1"), "{reason}");
+            assert!(reason.contains("knowwise up --rebuild"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let refused = index.update(&UpdateOptions::default()).unwrap_err();
+    assert!(matches!(refused, Error::IncompatibleIndex { .. }));
+    let report = index
+        .update(&UpdateOptions {
+            rebuild: true,
+            ..UpdateOptions::default()
+        })
+        .unwrap();
     assert!(report.rebuilt);
     assert_eq!(search_disabled(&index, "heron").hits.len(), 1);
     let _ = fs::remove_dir_all(&root);

@@ -52,6 +52,15 @@ struct SearchParams {
     /// Only paths matching these globs, such as `contracts/*.pdf`.
     #[serde(default)]
     paths: Vec<String>,
+    /// Only this language, such as `python` or `rust`.
+    #[serde(default)]
+    lang: Option<String>,
+    /// `definition` keeps symbol chunks. Omit for every chunk.
+    #[serde(default)]
+    kind: Option<String>,
+    /// Snippet window in source lines.
+    #[serde(default)]
+    context_lines: Option<u32>,
 }
 
 fn default_limit() -> usize {
@@ -60,7 +69,7 @@ fn default_limit() -> usize {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct CatParams {
-    /// Hit id (`h_<hex>:<n>`) or a path (`notes.pdf#page=2`).
+    /// Hit id (`h_<hex>:<n>`), `path#page=N`, or `path::Class.method`.
     reference: String,
     #[serde(default)]
     context: u32,
@@ -79,11 +88,30 @@ struct IndexParams {
     rebuild: bool,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FindSymbolParams {
+    /// Definition name, whole (`getPrimAtPath`) or partial (`formfield`).
+    name: String,
+    /// Symbol kind, such as `function`, `class`, or `method`.
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    lang: Option<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct OutlineParams {
+    /// File path relative to the indexed folder.
+    path: String,
+}
+
 #[tool_router]
 impl KnowWiseServer {
     #[tool(
         name = "search",
-        description = "Keyword search over the indexed folder. Pass plain keywords. This tool does not accept boolean operators, quoted phrases, or wildcards. It returns the same JSON as `knowwise search --format json`."
+        description = "Ranked keyword search over the indexed folder. Identifiers can be given whole (getPrimAtPath) or in parts (get prim at path). This tool does not accept boolean operators, quoted phrases, wildcards, or regular expressions. For a literal or regex search, run rg -n \"pattern\" --glob '!vendor/**'. It returns the same JSON as `knowwise search --format json`."
     )]
     async fn search(
         &self,
@@ -108,6 +136,9 @@ impl KnowWiseServer {
                 timeout: std::time::Duration::from_secs(10),
             };
             request.snippet = SnippetMode::Chars(240);
+            request.lang = params.lang;
+            request.kind = params.kind;
+            request.context_lines = params.context_lines;
             request.cancel = cancel;
             to_value(index.search(&request)?)
         })
@@ -116,7 +147,7 @@ impl KnowWiseServer {
 
     #[tool(
         name = "cat",
-        description = "Show the indexed text for a hit id or a path with a locator such as file.pdf#page=2, file.docx#paragraph=3, file.md#line=10, or deck.pptx#slide=1."
+        description = "Show the indexed text for a hit id, a path with a locator such as file.pdf#page=2, file.docx#paragraph=3, file.md#line=10, or deck.pptx#slide=1, or a symbol such as app.py::Query.add_q."
     )]
     async fn cat(
         &self,
@@ -174,11 +205,46 @@ impl KnowWiseServer {
         })
         .await
     }
+
+    #[tool(
+        name = "find_symbol",
+        description = "Find a definition by name or partial name. Returns the file, symbol, kind, signature, and line range. Identifiers can be whole or in parts. This is not a literal or regex search; for that, run rg -n \"pattern\" --glob '!vendor/**'."
+    )]
+    async fn find_symbol(
+        &self,
+        Parameters(params): Parameters<FindSymbolParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let index = Arc::clone(&self.index);
+        self.run(ctx, move |_| {
+            to_value(index.find_symbol(
+                &params.name,
+                params.kind.as_deref(),
+                params.lang.as_deref(),
+                &params.paths,
+            )?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "outline",
+        description = "List the symbols in one file with line ranges. The list comes from a best-effort line scanner (symbol_source is scanner), not a parser. For a literal or regex search, run rg."
+    )]
+    async fn outline(
+        &self,
+        Parameters(params): Parameters<OutlineParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let index = Arc::clone(&self.index);
+        self.run(ctx, move |_| to_value(index.outline(&params.path)?))
+            .await
+    }
 }
 
 #[tool_handler(
     name = "KnowWise",
-    instructions = "Keyword search over a local folder. Queries are keywords only: no boolean operators, quotes, or wildcards."
+    instructions = "Ranked keyword search over a local folder. Identifiers can be whole or in parts. Queries have no boolean operators, quotes, or wildcards. For a literal or regex search, run rg -n \"pattern\" --glob '!vendor/**'."
 )]
 impl ServerHandler for KnowWiseServer {}
 

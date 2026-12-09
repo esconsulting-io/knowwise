@@ -212,7 +212,8 @@
             "docx",
             "pptx",
             "pages",
-            "key"
+            "key",
+            "code"
           ]
         }
       },

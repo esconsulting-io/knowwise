@@ -13,7 +13,11 @@ pub enum Error {
     #[error("no KnowWise index found for {root}")]
     NoIndex { root: PathBuf, hint: String },
     /// The on-disk index is newer, corrupt, or incompatible and was not rebuilt.
-    #[error("incompatible index: {reason}")]
+    ///
+    /// `reason` is the message printed and returned in `knowwise.error/v1`.
+    /// An index from 0.3.0 or earlier uses the migration sentence, including
+    /// the `Run: knowwise up --rebuild` command.
+    #[error("{reason}")]
     IncompatibleIndex { reason: String },
     /// Another writer held the index lock until the wait expired.
     #[error("index is locked by another writer")]
@@ -64,9 +68,10 @@ impl Error {
     pub fn hint(&self) -> Option<&str> {
         match self {
             Error::NoIndex { hint, .. } => Some(hint.as_str()),
-            Error::IncompatibleIndex { .. } => Some(
+            Error::IncompatibleIndex { reason } => Some(reason.find("Run:").map_or(
                 "re-run `knowwise up` to rebuild, or pass --no-auto-rebuild to keep this error",
-            ),
+                |i| reason[i..].trim(),
+            )),
             _ => None,
         }
     }

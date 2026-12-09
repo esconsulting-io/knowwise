@@ -4,6 +4,33 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+KnowWise 0.4.0. The index format is 4. An index from 0.3.0 or earlier is not rebuilt automatically. See [docs/migration-0.4.md](docs/migration-0.4.md). This version is not tagged and is not a GitHub release.
+
+On SWE-bench Lite localization (274 instances) file Acc@5 is 64.60 and function Acc@10 is 39.78. The original target of 72 was missed. That 64.60 result was accepted on 2026-12-09. See [docs/benchmark.md](docs/benchmark.md) and [docs/decisions.md](docs/decisions.md).
+
+### Added
+
+- Code analyzer `code-v1`: whole identifiers and their parts, no stemming, so `AddTranslateOp` and `get prim at path` match.
+- Content routing. Text versus binary is decided from bytes. A short prose allowlist keeps the English stemmer. Logs, JSON, YAML, CSV, TSV, and TOML are code-class and are also stored in the stemmed field.
+- Line-based symbol scanner (no tree-sitter). Chunks follow definitions. Hits can carry `symbol`, `kind`, `language`, `signature`, and a line range.
+- `knowwise find` and MCP `find_symbol`. `knowwise outline` and MCP `outline`. `knowwise route`. `cat` accepts `path::Class.method`. `search` accepts `--lang` and `--kind`.
+- `path_v2`, so a query for the file stem matches `query_utils.py`.
+- Default skips for `vendor/`, `dist/`, `build/`, minified files, source maps, lockfiles, and generated headers (`--include-generated` puts them back). Test paths are demoted, not dropped (`--no-demote-tests`).
+- Long queries keep identifier-shaped terms and cap the rest.
+- Benchmark harness under `bench/codesearch/` for SWE-bench Lite localization.
+
+### Changed
+
+- **Breaking:** index format 4. `knowwise up` on an older index exits 4 with `index at <path> was built by an older KnowWise (format N). Run: knowwise up --rebuild [<path>]`. `--rebuild` deletes the old index and builds a new one. A fingerprint change inside format 4 still rebuilds automatically.
+- CSV and TSV stay types `csv` and `tsv` and are indexed with `code-v1` plus the stemmed field.
+- MCP and README tell agents to use ripgrep for a literal string or a regex. KnowWise does not grow an exact or regex mode.
+- Extension checks in the sniffer are case-insensitive.
+- Minimum Rust version remains 1.89.
+
+### Fixed
+
+- `serde_json` 1.0.157 (RUSTSEC-2026-0659). KnowWise does not deserialize JSON maps with boolean keys; the bump clears `cargo deny`.
+
 ## [0.3.0]
 
 First public release.

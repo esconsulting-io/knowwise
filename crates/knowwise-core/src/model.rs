@@ -17,8 +17,19 @@ pub const CAT_SCHEMA: &str = "knowwise.cat/v1";
 /// `knowwise.formats/v1`
 pub const FORMATS_SCHEMA: &str = "knowwise.formats/v1";
 
-pub const INDEX_FORMAT: u32 = 3;
+pub const INDEX_FORMAT: u32 = 4;
 pub const TOKENIZER_ID: &str = "en-v1";
+/// Identifier tokenizer. Whole token plus parts, no stemming.
+pub const CODE_TOKENIZER_ID: &str = "code-v1";
+/// Path tokenizer. Splits separators and camelCase and keeps the file stem.
+pub const PATH_TOKENIZER_ID: &str = "path_v2";
+/// Bumped when the prose allowlist or the binary sniff changes.
+pub const ROUTING_VERSION: u32 = 1;
+/// Bumped when the symbol scanner's keyword tables change.
+pub const SCANNER_VERSION: u32 = 1;
+pub const FIND_SCHEMA: &str = "knowwise.find/v1";
+pub const OUTLINE_SCHEMA: &str = "knowwise.outline/v1";
+pub const ROUTE_SCHEMA: &str = "knowwise.route/v1";
 /// Kept in the config fingerprint for compatibility. Blocks are packed up to
 /// [`CHUNK_MAX_TOKENS`] within a container; there is no lower bound.
 pub const CHUNK_MIN_TOKENS: u32 = 32;
@@ -104,6 +115,8 @@ pub enum ReasonCode {
     SymlinkLoop,
     OutsideRoot,
     IgnoredSecret,
+    /// Minified, generated, or a lockfile. Re-included with `--include-generated`.
+    Generated,
 }
 
 impl ReasonCode {
@@ -127,6 +140,7 @@ impl ReasonCode {
             ReasonCode::SymlinkLoop => "symlink_loop",
             ReasonCode::OutsideRoot => "outside_root",
             ReasonCode::IgnoredSecret => "ignored_secret",
+            ReasonCode::Generated => "generated",
         }
     }
 
@@ -252,6 +266,18 @@ pub enum Locator {
         paragraph_end: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         notes: Option<bool>,
+    },
+    /// A symbol or a generic code chunk. `kind_name` is empty when the
+    /// scanner found no definition and the chunk is only a line range.
+    Code {
+        line_start: u32,
+        line_end: u32,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        symbol_path: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        kind_name: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        language: String,
     },
 }
 
@@ -413,6 +439,18 @@ pub struct Hit {
     pub more_hits_in_doc: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explain: Option<String>,
+    /// Symbol path (`Class.method`) when the hit is a scanned definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// Always `scanner` when `symbol` is set. The scanner is best-effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -447,6 +485,69 @@ pub struct StatusReport {
     pub last_run: Option<UpdateReport>,
     pub skip_counts: std::collections::BTreeMap<String, u64>,
     pub freshness: FreshnessReport,
+    /// `prose` and `code` document counts. Omitted on an index that predates routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_class: Option<std::collections::BTreeMap<String, u64>>,
+}
+
+/// One definition from `find_symbol`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SymbolHit {
+    pub path: String,
+    pub symbol: String,
+    pub kind: String,
+    pub language: String,
+    pub signature: String,
+    pub line_start: u32,
+    pub line_end: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub score: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FindSymbolResponse {
+    pub schema: String,
+    pub name: String,
+    pub hits: Vec<SymbolHit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct OutlineSymbol {
+    pub name: String,
+    pub symbol: String,
+    pub kind: String,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub signature: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct OutlineReport {
+    pub schema: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub symbol_source: String,
+    pub symbols: Vec<OutlineSymbol>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RouteReport {
+    pub schema: String,
+    pub path: String,
+    pub class: String,
+    pub language: Option<String>,
+    pub chunker: String,
+    pub analyzer: String,
+    pub why: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

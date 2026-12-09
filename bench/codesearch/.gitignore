@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+data/
+mirrors/
+work/
+indexes/
+*.parquet
+knowwise-0.3.0
+knowwise-0.4.0

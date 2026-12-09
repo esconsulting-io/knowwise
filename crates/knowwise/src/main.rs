@@ -104,6 +104,9 @@ enum Command {
         memory_limit: Option<u64>,
         #[arg(long)]
         lock_timeout: Option<String>,
+        /// Index lockfiles, source maps, minified files, and generated headers.
+        #[arg(long)]
+        include_generated: bool,
     },
     /// Keyword search. Punctuation is ignored. There is no query syntax.
     ///
@@ -134,7 +137,33 @@ enum Command {
         refresh_timeout: Option<String>,
         #[arg(long)]
         explain: bool,
+        /// Only this language, such as `python` or `rust`.
+        #[arg(long)]
+        lang: Option<String>,
+        /// `definition` keeps symbol chunks. `any` is the default.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Snippet window in source lines.
+        #[arg(long)]
+        context_lines: Option<u32>,
+        /// Do not down-rank test paths.
+        #[arg(long)]
+        no_demote_tests: bool,
     },
+    /// Definitions by name or partial name. For a literal or regex search, use ripgrep.
+    Find {
+        name: String,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        lang: Option<String>,
+        #[arg(long)]
+        path: Vec<String>,
+    },
+    /// Symbols in one file, from the line scanner.
+    Outline { path: PathBuf },
+    /// Print how a file would be routed (prose or code, language, chunker).
+    Route { path: PathBuf },
     /// Print indexed text for a hit id or `path#page=N`.
     ///
     /// With no reference, or `-`, read one reference per line from stdin.
@@ -266,6 +295,7 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             no_store_text,
             memory_limit,
             lock_timeout,
+            include_generated,
         } => {
             let root = path
                 .or(cli.root.clone())
@@ -281,6 +311,7 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             opts.dry_run = dry_run;
             opts.no_auto_rebuild = no_auto_rebuild;
             opts.store_text = !no_store_text;
+            opts.include_generated = include_generated;
             if let Some(n) = cli.threads {
                 opts.threads = n;
             }
@@ -327,6 +358,10 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             no_refresh,
             refresh_timeout,
             explain,
+            lang,
+            kind,
+            context_lines,
+            no_demote_tests,
         } => {
             // Bad arguments are reported before the index is opened, so they
             // exit 2 even where there is no index.
@@ -343,6 +378,10 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             request.path_globs = path;
             request.dedupe_docs = dedupe_docs;
             request.explain = explain;
+            request.lang = lang;
+            request.kind = kind;
+            request.context_lines = context_lines;
+            request.demote_tests = !no_demote_tests;
             if let Some(n) = cli.threads {
                 request.threads = n;
             }
@@ -381,6 +420,35 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             } else {
                 Ok(0)
             }
+        }
+        Command::Find {
+            name,
+            kind,
+            lang,
+            path,
+        } => {
+            let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
+            let response = index.find_symbol(&name, kind.as_deref(), lang.as_deref(), &path)?;
+            output::emit_find(&response, format);
+            if response.hits.is_empty() {
+                Ok(1)
+            } else {
+                Ok(0)
+            }
+        }
+        Command::Outline { path } => {
+            let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
+            let rel = path.display().to_string();
+            let report = index.outline(&rel)?;
+            output::emit_outline(&report, format);
+            Ok(0)
+        }
+        Command::Route { path } => {
+            let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
+            let rel = path.display().to_string();
+            let report = index.explain_route(&rel)?;
+            output::emit_route(&report, format);
+            Ok(0)
         }
         Command::Cat { reference, context } => {
             let references = cat_references(reference)?;

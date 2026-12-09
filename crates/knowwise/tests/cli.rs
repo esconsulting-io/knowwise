@@ -957,3 +957,76 @@ fn markdown_search_count_includes_the_offset() {
     assert_ne!(first, second);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn find_symbol_and_outline_over_mcp_and_cli() {
+    let dir = std::env::temp_dir().join(format!("knowwise-symbols-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("app.py"),
+        "class Query:\n    def add_q(self, q):\n        return q\n",
+    )
+    .unwrap();
+    let root = dir.to_str().unwrap();
+    assert!(run(&["up", root]).status.success());
+
+    let found = stdout_ok(&[
+        "--root", root, "--format", "json", "find", "--lang", "python", "add_q",
+    ]);
+    let body: serde_json::Value = serde_json::from_str(&found).unwrap();
+    assert_eq!(body["schema"], "knowwise.find/v1");
+    assert_eq!(body["hits"][0]["symbol"], "Query.add_q");
+    assert_eq!(body["hits"][0]["path"], "app.py");
+
+    let outline = stdout_ok(&["--root", root, "--format", "json", "outline", "app.py"]);
+    let outline: serde_json::Value = serde_json::from_str(&outline).unwrap();
+    assert_eq!(outline["symbol_source"], "scanner");
+    assert!(outline["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["symbol"] == "Query.add_q"));
+
+    let route = stdout_ok(&["--root", root, "--format", "json", "route", "app.py"]);
+    let route: serde_json::Value = serde_json::from_str(&route).unwrap();
+    assert_eq!(route["class"], "code");
+    assert_eq!(route["analyzer"], "code-v1");
+
+    let mut session = McpSession::start(&dir);
+    let tools = session.request("tools/list", serde_json::json!({}));
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"find_symbol"), "{names:?}");
+    assert!(names.contains(&"outline"), "{names:?}");
+    let search_tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "search")
+        .unwrap();
+    let description = search_tool["description"].as_str().unwrap();
+    assert!(description.contains("boolean operators"), "{description}");
+    assert!(description.contains("rg -n"), "{description}");
+
+    let call = session.call(
+        "find_symbol",
+        serde_json::json!({ "name": "add_q", "lang": "python" }),
+    );
+    assert_eq!(call["result"]["isError"], false, "{call}");
+    let hit = &call["result"]["structuredContent"]["hits"][0];
+    assert_eq!(hit["symbol"], "Query.add_q");
+
+    let outlined = session.call("outline", serde_json::json!({ "path": "app.py" }));
+    assert_eq!(outlined["result"]["isError"], false, "{outlined}");
+    assert_eq!(
+        outlined["result"]["structuredContent"]["symbol_source"],
+        "scanner"
+    );
+    drop(session);
+    let _ = std::fs::remove_dir_all(&dir);
+}

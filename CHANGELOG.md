@@ -27,6 +27,10 @@ On SWE-bench Lite localization (274 instances) file Acc@5 is 64.60 and function 
 - Extension checks in the sniffer are case-insensitive.
 - Minimum Rust version remains 1.89.
 
+### Fixed
+
+- `serde_json` 1.0.157 (RUSTSEC-2026-0659). KnowWise does not deserialize JSON maps with boolean keys; the bump clears `cargo deny`.
+
 ## [0.3.0]
 
 First public release.

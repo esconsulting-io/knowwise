@@ -17,13 +17,16 @@ let document = knowwise_core::extract(path, &knowwise_core::ExtractOptions::defa
 let confined = index.extract_file("notes/agreement.pdf")?; // refuses paths outside the root
 let opts = index.saved_options(); // the options the index was last built with
 let markdown = knowwise_core::to_markdown(&document);
+let found = index.find_symbol(&knowwise_core::FindSymbolRequest::new("Query.add_q"))?;
+let outline = index.outline("src/lib.rs")?;
+let route = index.explain_route("src/lib.rs")?;
 let formats = knowwise_core::FormatRegistry::default();
 let _ = formats.formats();
 let _ = formats.default_ignores();
 let _ = formats.report();
 ```
 
-`Index::saved_options` returns `UpdateOptions` with the settings the last update used; pass it (with your own `rebuild`, threads, or deadline) to keep an index as `up` configured it. `Index::extract_file` is the confined form of `extract` for paths that come from an untrusted caller.
+`Index::saved_options` returns `UpdateOptions` with the settings the last update used; pass it (with your own `rebuild`, threads, or deadline) to keep an index as `up` configured it. `Index::extract_file` is the confined form of `extract` for paths that come from an untrusted caller. `Index::find_symbol` searches definition names. `Index::outline` runs the symbol scanner on one file. `Index::explain_route` reports prose versus code and why. `SearchRequest` adds `lang`, `kind`, `context_lines`, and `demote_tests`. `CatRef` accepts `path::Symbol`. Code-search behavior is specified in [code-search.md](code-search.md). An index from format 3 or earlier returns `Error::IncompatibleIndex` until `update` is called with `rebuild: true`.
 
 `Index::open` takes an `IndexLocation` (a directory, or a start path to discover). `Index` is `Send + Sync`. Methods are synchronous. There is no tokio in this crate and no process-global rayon pool; extraction uses a pool built for that call.
 

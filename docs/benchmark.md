@@ -61,3 +61,21 @@ Each step adds one layer, on the same instances:
 Twelve Python repos are bare mirrors. Each instance is a `git worktree` at `base_commit`. One KnowWise index per instance, in a directory outside the tree (`--index-dir`). Search uses `--no-refresh` so timing is the query, not a walk. The issue text is capped at 4,000 characters. No model writes the query.
 
 Licenses of SWE-bench and the upstream repos apply to those checkouts. Do not commit them.
+
+## Measured (2026-12-09)
+
+274 instances. KnowWise 0.4.0 is the B3 binary. KnowWise 0.3.0 is B0. B1 and B2 were not built as separate binaries. The file-level BM25 sanity check was not run. The ripgrep column is the harness heuristic (the same ranking rule as `rg -c -F` per term), not a live `rg` process. Query time is the library timer for the capped issue text at `--limit 200`.
+
+| system | file Acc@1 | file Acc@3 | file Acc@5 | function Acc@5 | function Acc@10 | MRR | query p50 | query p95 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| KnowWise 0.3.0 | 21.17 | 39.42 | 46.35 | 18.25 | 21.53 | 0.330 | 283 ms | 430 ms |
+| KnowWise 0.4.0 | 43.43 | 57.30 | 64.60 | 35.77 | 39.78 | 0.527 | 196 ms | 223 ms |
+| ripgrep heuristic |  |  | 44.16 |  |  |  |  |  |
+| published BM25 |  |  | 61.68 |  | 36.86 |  |  |  |
+| gate |  |  | 72 |  |  |  |  |  |
+
+File Acc@5 of 64.60 misses the gate of 72. It is 18.2 points above KnowWise 0.3.0 on the same instances and about 2.9 points above the published BM25 figure.
+
+Index size, incremental index per repo, median bytes: 144 MB (0.3.0) and 152 MB (0.4.0), ratio 1.08. The largest cold index of a repo grew by 1.46× (pytest). That is under the 2× guardrail. One incremental index reached 2.40× a smaller 0.3.0 snapshot of a different commit; that is not a cold rebuild of the same tree.
+
+Issue-text query p50 is 196 ms, over the 100 ms guardrail. On the django index, short lookups were lower: `FilePathField formfield` 24 ms, `QuerySet` 52 ms, `get_model` 84 ms. The summaries are `bench/codesearch/results/b0.json` and `results/b3.json`.

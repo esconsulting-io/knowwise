@@ -41,9 +41,11 @@ File Acc@5 of at least 72 on all 274 instances is the only gate. Function Acc@10
 
 ## Results
 
-Checked-in summaries:
+Checked-in summaries from the 2026-12-09 run (274 instances). File Acc@5 for 0.4.0 is 64.60, which misses the gate of 72. The full table is in [docs/benchmark.md](../../docs/benchmark.md).
 
-| file | system |
-| --- | --- |
-| `results/b0.json` | KnowWise 0.3.0, before the code-search index |
-| `results/b3.json` | KnowWise 0.4.0 |
+| file | system | file Acc@5 | function Acc@10 |
+| --- | --- | --- | --- |
+| `results/b0.json` | KnowWise 0.3.0 | 46.35 | 21.53 |
+| `results/b3.json` | KnowWise 0.4.0 | 64.60 | 39.78 |
+
+The same run's ripgrep heuristic scored 44.16 file Acc@5. `--skip-bm25` was set, so the file-level BM25 sanity check is not in these files.

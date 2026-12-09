@@ -84,7 +84,7 @@ Parts of one or two characters are dropped (`Op` in `AddTranslateOp`, `At` in `g
 
 So `UsdGeom.Xform.AddTranslateOp` is searchable as the whole name, as `AddTranslateOp`, and as `translate`. `pthread_create` matches `create pthread`. `query_utils.py` matches `query_utils`.
 
-The query uses the same analyzer. A dotted or snake_case query also adds a phrase of the parts in order. Parts are weighted below the whole token (about 0.35× versus 1×), because on Python, keeping the whole snake_case name works better than decomposing it.
+The query uses the same analyzer. A dotted or snake_case query also adds a phrase of the parts in order. Parts are weighted below the whole token (about 0.35× versus 1×), because on Python, keeping the whole snake_case name works better than decomposing it. When one identifier splits into two or more parts, those parts have to occur together. A shared tail such as `marker` does not by itself retrieve a different identifier.
 
 ### `path_v2`
 

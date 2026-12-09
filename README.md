@@ -190,7 +190,7 @@ The rules, with the reasons, are in [docs/code-search.md](docs/code-search.md). 
 
 On the fixture corpus a query is about 1.5 ms. Indexing 10,000 small text files takes about 6.7 s on a 4-core container (`bench/perf/run.sh --count 10000`). A second `up` with nothing changed is about 0.1 s.
 
-Code-search quality is measured on SWE-bench Lite issue localization. The method and the latest numbers are in [docs/benchmark.md](docs/benchmark.md) and [bench/codesearch/README.md](bench/codesearch/README.md). The document-QA harness is in [bench/madqa/README.md](bench/madqa/README.md).
+Code-search quality is measured on SWE-bench Lite issue localization. On the 274-instance subset, KnowWise 0.4.0 reaches file Acc@5 of 64.60 (the gate is 72) and function Acc@10 of 39.78. The method and the full table are in [docs/benchmark.md](docs/benchmark.md) and [bench/codesearch/README.md](bench/codesearch/README.md). The document-QA harness is in [bench/madqa/README.md](bench/madqa/README.md).
 
 ---
 

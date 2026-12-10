@@ -100,6 +100,32 @@ fn cat_round_trips_hits_and_paths() {
 }
 
 #[test]
+fn cat_nested_symbol_uses_the_method_chunk() {
+    let root = temp_dir("cat-symbol");
+    fs::write(
+        root.join("app.py"),
+        "class Query:\n    def add_q(self, q):\n        return q\n    def unrelated(self):\n        return 7\n",
+    )
+    .unwrap();
+    let index = build(&root, UpdateOptions::default());
+    let result = index
+        .cat(
+            &CatRef::Symbol {
+                path: "app.py".into(),
+                symbol: "Query.add_q".into(),
+            },
+            0,
+        )
+        .unwrap();
+    assert!(
+        matches!(result.locator, Locator::Code { symbol_path, .. } if symbol_path == "Query.add_q")
+    );
+    assert!(result.markdown.contains("def add_q"));
+    drop(index);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn refresh_keeps_the_options_up_was_given() {
     let root = temp_dir("opts");
     fs::write(

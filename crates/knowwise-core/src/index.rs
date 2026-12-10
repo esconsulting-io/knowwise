@@ -36,6 +36,13 @@ const BATCH: usize = 32;
 /// Above this many segments an update merges them all into one.
 const MAX_SEGMENTS: usize = 8;
 
+enum CatChunk<'a> {
+    First,
+    Located(LocatorSpec),
+    Ordinal(u32),
+    Symbol { path: &'a str, start: u32 },
+}
+
 struct Fields {
     body: tantivy::schema::Field,
     title: tantivy::schema::Field,
@@ -784,9 +791,9 @@ impl Index {
         let manifest = store::load_manifest(&self.index_dir)?;
         match reference {
             CatRef::HitId(id) => self.cat_hit(&manifest, id, context),
-            CatRef::Path(path) => self.cat_path(&manifest, path, None, context, None),
+            CatRef::Path(path) => self.cat_path(&manifest, path, CatChunk::First, context),
             CatRef::Located { path, spec } => {
-                self.cat_path(&manifest, path, Some(*spec), context, None)
+                self.cat_path(&manifest, path, CatChunk::Located(*spec), context)
             }
             CatRef::Symbol { path, symbol } => self.cat_symbol(&manifest, path, symbol, context),
         }
@@ -1054,16 +1061,15 @@ impl Index {
                 "hit id {hit_id} matches more than one file; search again for a fresh id"
             )));
         }
-        self.cat_path(manifest, &meta_path, None, context, Some(ord))
+        self.cat_path(manifest, &meta_path, CatChunk::Ordinal(ord), context)
     }
 
     fn cat_path(
         &self,
         manifest: &Manifest,
         path: &str,
-        spec: Option<LocatorSpec>,
+        selection: CatChunk<'_>,
         context: u32,
-        ordinal: Option<u32>,
     ) -> Result<CatResult> {
         let meta = manifest
             .docs
@@ -1071,14 +1077,20 @@ impl Index {
             .ok_or_else(|| Error::invalid(format!("path is not in the index: {path}")))?;
         let document = store::load_document(&self.index_dir, &meta.content_hash)?;
         let (_class, _lang, chunks) = codechunk::index_chunks(path, &document);
-        let chunk = if let Some(ord) = ordinal {
-            chunks.into_iter().find(|c| c.ordinal == ord)
-        } else if let Some(spec) = spec {
-            chunks
-                .into_iter()
-                .find(|c| locator_matches(&c.locator, spec))
-        } else {
-            chunks.into_iter().next()
+        let chunk = match selection {
+            CatChunk::First => chunks.first(),
+            CatChunk::Ordinal(ord) => chunks.iter().find(|chunk| chunk.ordinal == ord),
+            CatChunk::Located(spec) => chunks
+                .iter()
+                .find(|chunk| locator_matches(&chunk.locator, spec)),
+            CatChunk::Symbol { path, start } => chunks
+                .iter()
+                .find(|chunk| chunk.symbol_path == path)
+                .or_else(|| {
+                    chunks
+                        .iter()
+                        .find(|chunk| locator_matches(&chunk.locator, LocatorSpec::Line(start)))
+                }),
         };
         let Some(chunk) = chunk else {
             return Err(Error::invalid("no chunk matches that locator"));
@@ -1088,7 +1100,7 @@ impl Index {
             schema: CAT_SCHEMA.to_string(),
             path: path.to_string(),
             hit_id: Some(hit_id(&meta.doc_id, chunk.ordinal as u64)),
-            locator: chunk.locator,
+            locator: chunk.locator.clone(),
             markdown,
         })
     }
@@ -1229,6 +1241,9 @@ impl Index {
                     (text.0, text.1)
                 }
             };
+            let parent = symbol
+                .rsplit_once('.')
+                .map(|(parent, _)| parent.to_string());
             hits.push(SymbolHit {
                 path: hit.path,
                 symbol,
@@ -1237,7 +1252,7 @@ impl Index {
                 signature: hit.signature.unwrap_or_default(),
                 line_start,
                 line_end,
-                parent: None,
+                parent,
                 score: hit.score,
             });
         }
@@ -1316,9 +1331,11 @@ impl Index {
         self.cat_path(
             manifest,
             path,
-            Some(LocatorSpec::Line(found.line_start)),
+            CatChunk::Symbol {
+                path: &found.symbol,
+                start: found.line_start,
+            },
             context,
-            None,
         )
     }
 }

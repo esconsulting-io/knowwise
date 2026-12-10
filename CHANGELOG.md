@@ -34,6 +34,8 @@ On SWE-bench Lite localization (274 instances) file Acc@5 is 64.60 and function 
 - `serde_json` 1.0.157 (RUSTSEC-2026-0659). KnowWise does not deserialize JSON maps with boolean keys; the bump clears `cargo deny`.
 - Decode source files for `outline` with the same encoding detection used by indexing, including UTF-16 byte-order marks.
 
+- Exit cleanly when a CLI pipeline closes stdout before all output is written.
+
 ## [0.3.0]
 
 First public release.

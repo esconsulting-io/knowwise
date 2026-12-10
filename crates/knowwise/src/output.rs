@@ -5,6 +5,7 @@
 //! document and `jsonl` is one JSON value per line.
 
 use std::fmt::Write;
+use std::io::{self, Write as IoWrite};
 use std::path::Path;
 
 use knowwise_core::{
@@ -15,100 +16,132 @@ use knowwise_core::{
 
 use super::OutFormat;
 
-pub(crate) fn emit_search(response: &SearchResponse, offset: usize, format: OutFormat) {
+pub(crate) fn emit_search(
+    out: &mut impl IoWrite,
+    response: &SearchResponse,
+    offset: usize,
+    format: OutFormat,
+) -> io::Result<()> {
     match format {
-        OutFormat::Json => emit_json(response),
+        OutFormat::Json => emit_json(out, response),
         OutFormat::Jsonl => {
             for hit in &response.hits {
-                emit_json(hit);
+                emit_json(out, hit)?;
             }
+            Ok(())
         }
         OutFormat::Human | OutFormat::Text if response.hits.is_empty() => {
             eprintln!("no hits");
+            Ok(())
         }
-        OutFormat::Human => emit_rendered(&search_human(response)),
-        OutFormat::Text => emit_rendered(&search_text(response)),
-        OutFormat::Md => emit_rendered(&search_md(response, offset)),
+        OutFormat::Human => emit_rendered(out, &search_human(response)),
+        OutFormat::Text => emit_rendered(out, &search_text(response)),
+        OutFormat::Md => emit_rendered(out, &search_md(response, offset)),
     }
 }
 
-pub(crate) fn emit_update(report: &UpdateReport, format: OutFormat) {
+pub(crate) fn emit_update(
+    out: &mut impl IoWrite,
+    report: &UpdateReport,
+    format: OutFormat,
+) -> io::Result<()> {
     match format {
-        OutFormat::Json | OutFormat::Jsonl => emit_json(report),
-        OutFormat::Human => emit_rendered(&update_human(report)),
-        OutFormat::Text => emit_rendered(&update_text(report)),
-        OutFormat::Md => emit_rendered(&update_md(report)),
+        OutFormat::Json | OutFormat::Jsonl => emit_json(out, report),
+        OutFormat::Human => emit_rendered(out, &update_human(report)),
+        OutFormat::Text => emit_rendered(out, &update_text(report)),
+        OutFormat::Md => emit_rendered(out, &update_md(report)),
     }
 }
 
-pub(crate) fn emit_status(report: &StatusReport, format: OutFormat) {
+pub(crate) fn emit_status(
+    out: &mut impl IoWrite,
+    report: &StatusReport,
+    format: OutFormat,
+) -> io::Result<()> {
     match format {
-        OutFormat::Json | OutFormat::Jsonl => emit_json(report),
-        OutFormat::Human => emit_rendered(&status_human(report)),
-        OutFormat::Text => emit_rendered(&status_text(report)),
-        OutFormat::Md => emit_rendered(&status_md(report)),
+        OutFormat::Json | OutFormat::Jsonl => emit_json(out, report),
+        OutFormat::Human => emit_rendered(out, &status_human(report)),
+        OutFormat::Text => emit_rendered(out, &status_text(report)),
+        OutFormat::Md => emit_rendered(out, &status_md(report)),
     }
 }
 
-pub(crate) fn emit_formats(report: &FormatsReport, format: OutFormat) {
+pub(crate) fn emit_formats(
+    out: &mut impl IoWrite,
+    report: &FormatsReport,
+    format: OutFormat,
+) -> io::Result<()> {
     match format {
-        OutFormat::Json | OutFormat::Jsonl => emit_json(report),
-        OutFormat::Human => emit_rendered(&formats_human(report)),
-        OutFormat::Text => emit_rendered(&formats_text(report)),
-        OutFormat::Md => emit_rendered(&formats_md(report)),
+        OutFormat::Json | OutFormat::Jsonl => emit_json(out, report),
+        OutFormat::Human => emit_rendered(out, &formats_human(report)),
+        OutFormat::Text => emit_rendered(out, &formats_text(report)),
+        OutFormat::Md => emit_rendered(out, &formats_md(report)),
     }
 }
 
 /// One cat result is a single JSON object. Several results are one JSON
 /// array, so `--format json` stays one document. `jsonl` is one object per line.
-pub(crate) fn emit_cats(results: &[CatResult], format: OutFormat) {
+pub(crate) fn emit_cats(
+    out: &mut impl IoWrite,
+    results: &[CatResult],
+    format: OutFormat,
+) -> io::Result<()> {
     match format {
-        OutFormat::Json if results.len() == 1 => emit_json(&results[0]),
-        OutFormat::Json => emit_json(&results),
+        OutFormat::Json if results.len() == 1 => emit_json(out, &results[0]),
+        OutFormat::Json => emit_json(out, &results),
         OutFormat::Jsonl => {
             for result in results {
-                emit_json(result);
+                emit_json(out, result)?;
             }
+            Ok(())
         }
         OutFormat::Human | OutFormat::Text | OutFormat::Md => {
             for (i, result) in results.iter().enumerate() {
                 if i > 0 {
-                    println!();
+                    writeln!(out)?;
                 }
                 let text = match format {
                     OutFormat::Text => cat_body(&result.markdown).to_string(),
                     OutFormat::Md => cat_md(result),
                     OutFormat::Human | OutFormat::Json | OutFormat::Jsonl => cat_human(result),
                 };
-                emit_rendered(&text);
+                emit_rendered(out, &text)?;
             }
+            Ok(())
         }
     }
 }
 
-pub(crate) fn emit_document(path: &Path, document: &Document, format: OutFormat) {
+pub(crate) fn emit_document(
+    out: &mut impl IoWrite,
+    path: &Path,
+    document: &Document,
+    format: OutFormat,
+) -> io::Result<()> {
     match format {
-        OutFormat::Json | OutFormat::Jsonl => emit_json(document),
-        OutFormat::Text => emit_rendered(&document_text(document)),
-        OutFormat::Md => emit_rendered(&knowwise_core::to_markdown(document)),
-        OutFormat::Human => emit_rendered(&document_human(path, document)),
+        OutFormat::Json | OutFormat::Jsonl => emit_json(out, document),
+        OutFormat::Text => emit_rendered(out, &document_text(document)),
+        OutFormat::Md => emit_rendered(out, &knowwise_core::to_markdown(document)),
+        OutFormat::Human => emit_rendered(out, &document_human(path, document)),
     }
 }
 
-fn emit_json(value: &impl serde::Serialize) {
-    println!(
+fn emit_json(out: &mut impl IoWrite, value: &impl serde::Serialize) -> io::Result<()> {
+    writeln!(
+        out,
         "{}",
         serde_json::to_string(value).unwrap_or_else(|_| "{}".into())
-    );
+    )
 }
 
-fn emit_rendered(text: &str) {
+fn emit_rendered(out: &mut impl IoWrite, text: &str) -> io::Result<()> {
     if text.is_empty() {
-        return;
+        return Ok(());
     }
-    print!("{text}");
-    if !text.ends_with('\n') {
-        println!();
+    if text.ends_with('\n') {
+        write!(out, "{text}")
+    } else {
+        writeln!(out, "{text}")
     }
 }
 
@@ -134,14 +167,18 @@ fn hit_label(hit: &Hit) -> String {
     }
 }
 
-pub(crate) fn emit_find(response: &FindSymbolResponse, format: OutFormat) {
+pub(crate) fn emit_find(
+    out: &mut impl IoWrite,
+    response: &FindSymbolResponse,
+    format: OutFormat,
+) -> io::Result<()> {
     match format {
-        OutFormat::Json | OutFormat::Jsonl => emit_json(response),
+        OutFormat::Json | OutFormat::Jsonl => emit_json(out, response),
         _ => {
-            let mut out = String::new();
+            let mut text = String::new();
             for hit in &response.hits {
                 let _ = writeln!(
-                    out,
+                    text,
                     "{:.3}\t{}:{}-{}\t{}\t{}",
                     hit.score,
                     one_line(&hit.path),
@@ -151,19 +188,23 @@ pub(crate) fn emit_find(response: &FindSymbolResponse, format: OutFormat) {
                     one_line(&hit.symbol)
                 );
             }
-            emit_rendered(&out);
+            emit_rendered(out, &text)
         }
     }
 }
 
-pub(crate) fn emit_outline(report: &OutlineReport, format: OutFormat) {
+pub(crate) fn emit_outline(
+    out: &mut impl IoWrite,
+    report: &OutlineReport,
+    format: OutFormat,
+) -> io::Result<()> {
     match format {
-        OutFormat::Json | OutFormat::Jsonl => emit_json(report),
+        OutFormat::Json | OutFormat::Jsonl => emit_json(out, report),
         _ => {
-            let mut out = String::new();
+            let mut text = String::new();
             for sym in &report.symbols {
                 let _ = writeln!(
-                    out,
+                    text,
                     "{}:{}\t{}\t{}",
                     sym.line_start,
                     sym.line_end,
@@ -171,22 +212,29 @@ pub(crate) fn emit_outline(report: &OutlineReport, format: OutFormat) {
                     one_line(&sym.symbol)
                 );
             }
-            emit_rendered(&out);
+            emit_rendered(out, &text)
         }
     }
 }
 
-pub(crate) fn emit_route(report: &RouteReport, format: OutFormat) {
+pub(crate) fn emit_route(
+    out: &mut impl IoWrite,
+    report: &RouteReport,
+    format: OutFormat,
+) -> io::Result<()> {
     match format {
-        OutFormat::Json | OutFormat::Jsonl => emit_json(report),
-        _ => emit_rendered(&format!(
-            "{}\t{}\t{}\t{}\t{}\n",
-            report.class,
-            report.chunker,
-            report.analyzer,
-            report.language.as_deref().unwrap_or(""),
-            report.why
-        )),
+        OutFormat::Json | OutFormat::Jsonl => emit_json(out, report),
+        _ => emit_rendered(
+            out,
+            &format!(
+                "{}\t{}\t{}\t{}\t{}\n",
+                report.class,
+                report.chunker,
+                report.analyzer,
+                report.language.as_deref().unwrap_or(""),
+                report.why
+            ),
+        ),
     }
 }
 

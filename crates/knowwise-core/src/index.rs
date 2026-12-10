@@ -750,7 +750,7 @@ impl Index {
         };
         self.incompatible_until_rebuilt()?;
         let manifest = store::load_manifest(&self.index_dir)?;
-        let (query_terms, hits, total) = self.collect_hits(request, &manifest)?;
+        let (query_terms, hits, total) = self.collect_hits(request, &manifest, None)?;
         Ok(SearchResponse {
             schema: SEARCH_SCHEMA.to_string(),
             query: request.query.clone(),
@@ -884,6 +884,7 @@ impl Index {
         &self,
         request: &SearchRequest,
         manifest: &Manifest,
+        symbol_kind: Option<&str>,
     ) -> Result<(Vec<String>, Vec<Hit>, u64)> {
         let (clauses, terms) = tokenize::plan_query(&request.query);
         if clauses.is_empty() {
@@ -921,7 +922,7 @@ impl Index {
             }
             Some(allowed)
         };
-        let query = build_query(&self.fields, &clauses, filter, request);
+        let query = build_query(&self.fields, &clauses, filter, request, symbol_kind);
         let searcher = self.current_reader()?.searcher();
         let top = searcher
             .search(&query, &TopDocs::with_limit(HIT_CAP).order_by_score())
@@ -1206,20 +1207,15 @@ impl Index {
         request.kind = Some("definition".into());
         request.lang = lang.map(str::to_string);
         request.path_globs = paths.to_vec();
-        request.refresh = RefreshMode::Disabled;
         request.demote_tests = false;
-        let response = self.search(&request)?;
+        let manifest = store::load_manifest(&self.index_dir)?;
+        let (_, candidates, _) = self.collect_hits(&request, &manifest, kind)?;
         let needle = name.to_ascii_lowercase();
         let mut hits = Vec::new();
-        for hit in response.hits {
+        for hit in candidates {
             let Some(symbol) = hit.symbol else {
                 continue;
             };
-            if let Some(kind) = kind {
-                if !hit.kind.as_deref().unwrap_or("").eq_ignore_ascii_case(kind) {
-                    continue;
-                }
-            }
             let partial = !needle.contains(' ')
                 && !symbol.to_ascii_lowercase().contains(&needle)
                 && !symbol
@@ -1270,7 +1266,7 @@ impl Index {
         let opts = self.saved_options();
         let target = discover::confine_path(&self.root, &self.index_dir, path, &opts)?;
         let bytes = std::fs::read(&target)?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let text = extract::decode_with_label(&bytes, None);
         let language = crate::route::language_hint(Path::new(path)).map(str::to_string);
         let symbols = crate::symbols::scan(&text, language.as_deref());
         Ok(OutlineReport {
@@ -1759,6 +1755,7 @@ fn build_query(
     clauses: &[tokenize::QueryClause],
     allowed_docs: Option<Vec<Term>>,
     request: &SearchRequest,
+    symbol_kind: Option<&str>,
 ) -> BooleanQuery {
     let mut prose: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     let mut code: Vec<(Occur, Box<dyn Query>)> = Vec::new();
@@ -1839,6 +1836,16 @@ fn build_query(
                 Term::from_field_u64(fields.is_def, 1),
                 IndexRecordOption::Basic,
             )),
+        ));
+    }
+    if let Some(kind) = symbol_kind {
+        let query = TermQuery::new(
+            Term::from_field_text(fields.kind, &kind.to_ascii_lowercase()),
+            IndexRecordOption::Basic,
+        );
+        must.push((
+            Occur::Must,
+            Box::new(ConstScoreQuery::new(Box::new(query), 0.0)),
         ));
     }
     BooleanQuery::new(must)

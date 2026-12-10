@@ -4,12 +4,12 @@ mod mcp;
 mod output;
 
 use clap::{ArgAction, CommandFactory, Parser, Subcommand, ValueEnum};
-use clap_complete::Shell;
+use clap_complete::{Generator, Shell};
 use knowwise_core::{
     parse_duration, parse_include, parse_types, CatRef, ExtractOptions, FormatRegistry, Index,
     IndexLocation, RefreshMode, SearchRequest, SnippetMode, UpdateOptions, ERROR_SCHEMA,
 };
-use std::io::{IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -213,7 +213,7 @@ fn main() -> ExitCode {
     } else {
         format
     };
-    let code = match run(cli, format) {
+    let code = match run(cli, format, &mut io::stdout()) {
         Ok(code) => code,
         Err(err) => {
             emit_error(&err, error_format);
@@ -244,7 +244,7 @@ fn clap_failure(err: &clap::Error) -> u8 {
             "message": first,
             "hint": "run `knowwise --help`",
         });
-        println!("{body}");
+        let _ = writeln!(io::stdout(), "{body}");
     }
     2
 }
@@ -275,7 +275,7 @@ fn format_from_args() -> OutFormat {
 }
 
 #[allow(clippy::field_reassign_with_default)]
-fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
+fn run(cli: Cli, format: OutFormat, stdout: &mut impl Write) -> knowwise_core::Result<i32> {
     match cli.command {
         Command::Up {
             path,
@@ -338,12 +338,15 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             let cancel = install_cancel();
             opts.cancel = cancel;
             let report = index.update(&opts)?;
-            output::emit_update(&report, format);
-            if strict && report.files_failed > 0 {
-                Ok(6)
-            } else {
-                Ok(0)
-            }
+            let written = output::emit_update(stdout, &report, format);
+            Ok(output_exit_code(
+                written,
+                if strict && report.files_failed > 0 {
+                    6
+                } else {
+                    0
+                },
+            ))
         }
         Command::Search {
             query,
@@ -414,12 +417,11 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             }
             request.cancel = install_cancel();
             let response = index.search(&request)?;
-            output::emit_search(&response, offset, format);
-            if response.hits.is_empty() {
-                Ok(1)
-            } else {
-                Ok(0)
-            }
+            let written = output::emit_search(stdout, &response, offset, format);
+            Ok(output_exit_code(
+                written,
+                i32::from(response.hits.is_empty()),
+            ))
         }
         Command::Find {
             name,
@@ -429,26 +431,25 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
         } => {
             let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
             let response = index.find_symbol(&name, kind.as_deref(), lang.as_deref(), &path)?;
-            output::emit_find(&response, format);
-            if response.hits.is_empty() {
-                Ok(1)
-            } else {
-                Ok(0)
-            }
+            let written = output::emit_find(stdout, &response, format);
+            Ok(output_exit_code(
+                written,
+                i32::from(response.hits.is_empty()),
+            ))
         }
         Command::Outline { path } => {
             let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
             let rel = path.display().to_string();
             let report = index.outline(&rel)?;
-            output::emit_outline(&report, format);
-            Ok(0)
+            let written = output::emit_outline(stdout, &report, format);
+            Ok(output_exit_code(written, 0))
         }
         Command::Route { path } => {
             let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
             let rel = path.display().to_string();
             let report = index.explain_route(&rel)?;
-            output::emit_route(&report, format);
-            Ok(0)
+            let written = output::emit_route(stdout, &report, format);
+            Ok(output_exit_code(written, 0))
         }
         Command::Cat { reference, context } => {
             let references = cat_references(reference)?;
@@ -463,8 +464,8 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             for cat_ref in &parsed {
                 results.push(index.cat(cat_ref, context)?);
             }
-            output::emit_cats(&results, format);
-            Ok(0)
+            let written = output::emit_cats(stdout, &results, format);
+            Ok(output_exit_code(written, 0))
         }
         Command::Extract {
             path,
@@ -479,14 +480,14 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             }
             let document = knowwise_core::extract(&path, &opts)?;
             let format = extract_format.unwrap_or(format);
-            output::emit_document(&path, &document, format);
-            Ok(0)
+            let written = output::emit_document(stdout, &path, &document, format);
+            Ok(output_exit_code(written, 0))
         }
         Command::Status => {
             let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
             let report = index.status()?;
-            output::emit_status(&report, format);
-            Ok(0)
+            let written = output::emit_status(stdout, &report, format);
+            Ok(output_exit_code(written, 0))
         }
         Command::Clean { yes } => {
             if !yes && std::io::stdin().is_terminal() {
@@ -508,12 +509,12 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
         }
         Command::Formats => {
             let report = FormatRegistry::default().report();
-            output::emit_formats(&report, format);
-            Ok(0)
+            let written = output::emit_formats(stdout, &report, format);
+            Ok(output_exit_code(written, 0))
         }
         Command::Version => {
-            println!("knowwise {}", knowwise_core::VERSION);
-            Ok(0)
+            let written = writeln!(stdout, "knowwise {}", knowwise_core::VERSION);
+            Ok(output_exit_code(written, 0))
         }
         Command::Mcp => {
             let index = open_for_search(cli.root.clone(), cli.index_dir.clone())?;
@@ -527,9 +528,25 @@ fn run(cli: Cli, format: OutFormat) -> knowwise_core::Result<i32> {
             Ok(0)
         }
         Command::Completions { shell } => {
-            let mut cmd = Cli::command();
-            clap_complete::generate(shell, &mut cmd, "knowwise", &mut std::io::stdout());
-            Ok(0)
+            let mut cmd = Cli::command().bin_name("knowwise");
+            cmd.build();
+            let written = shell
+                .try_generate(&cmd, stdout)
+                .and_then(|()| stdout.flush());
+            Ok(output_exit_code(written, 0))
+        }
+    }
+}
+
+/// A downstream reader may close normally. Preserve the command's own exit
+/// status in that case. Other output failures use the documented I/O exit code.
+fn output_exit_code(written: io::Result<()>, code: i32) -> i32 {
+    match written {
+        Ok(()) => code,
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => code,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "could not write to stdout: {err}");
+            knowwise_core::Error::from(err).code()
         }
     }
 }
@@ -630,7 +647,7 @@ fn emit_error(err: &knowwise_core::Error, format: OutFormat) {
             "message": err.to_string(),
             "hint": err.hint(),
         });
-        println!("{body}");
+        let _ = writeln!(io::stdout(), "{body}");
     } else if !matches!(err, knowwise_core::Error::NoIndex { .. }) {
         eprintln!("{err}");
         if let Some(hint) = err.hint() {

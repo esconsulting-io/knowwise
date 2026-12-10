@@ -1254,7 +1254,7 @@ impl Index {
         let opts = self.saved_options();
         let target = discover::confine_path(&self.root, &self.index_dir, path, &opts)?;
         let bytes = std::fs::read(&target)?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let text = extract::decode_with_label(&bytes, None);
         let language = crate::route::language_hint(Path::new(path)).map(str::to_string);
         let symbols = crate::symbols::scan(&text, language.as_deref());
         Ok(OutlineReport {

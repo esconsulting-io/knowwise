@@ -7,6 +7,8 @@ mod ooxml;
 mod pdf;
 mod text;
 
+pub(crate) use text::decode_with_label;
+
 use std::path::Path;
 
 use crate::model::{DocType, Document, ReasonCode};

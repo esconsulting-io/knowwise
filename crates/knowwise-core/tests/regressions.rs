@@ -427,6 +427,37 @@ fn an_unreadable_file_is_a_permission_failure() {
 }
 
 #[test]
+fn outline_decodes_both_utf16_byte_orders_like_indexing() {
+    let root = temp_dir("outline-utf16");
+    let source = "# fixture\ndef marker():\n    return 7\n";
+    for (path, bom, little_endian) in [
+        ("little.py", [0xff, 0xfe], true),
+        ("big.py", [0xfe, 0xff], false),
+    ] {
+        let mut bytes = bom.to_vec();
+        for unit in source.encode_utf16() {
+            bytes.extend(if little_endian {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            });
+        }
+        fs::write(root.join(path), bytes).unwrap();
+    }
+    let index = build(&root, UpdateOptions::default());
+    let found = index.find_symbol("marker", None, None, &[]).unwrap();
+    assert_eq!(found.hits.len(), 2);
+    for hit in found.hits {
+        let outline = index.outline(&hit.path).unwrap();
+        assert_eq!(outline.symbols.len(), 1, "{}", hit.path);
+        assert_eq!(outline.symbols[0].name, "marker");
+        assert_eq!(outline.symbols[0].line_start, hit.line_start);
+    }
+    drop(index);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn snippets_contain_a_match_deep_in_a_chunk() {
     let root = temp_dir("snippet");
     let body = format!(

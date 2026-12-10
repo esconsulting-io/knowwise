@@ -32,6 +32,7 @@ On SWE-bench Lite localization (274 instances) file Acc@5 is 64.60 and function 
 - Apply the symbol-kind filter before the result limit in `knowwise find` and MCP `find_symbol`, so other kinds cannot crowd matching definitions out of the results.
 
 - `serde_json` 1.0.157 (RUSTSEC-2026-0659). KnowWise does not deserialize JSON maps with boolean keys; the bump clears `cargo deny`.
+- Decode source files for `outline` with the same encoding detection used by indexing, including UTF-16 byte-order marks.
 
 ## [0.3.0]
 

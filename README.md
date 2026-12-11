@@ -2,6 +2,9 @@
 
 **KnowWise is a local keyword index for a folder of documents and source code.** One binary, no server, no embeddings, and no API key. A hit is a passage from your files, with the place it was found: a page, a paragraph, a line, or a function.
 
+![KnowWise indexing and searching five Apollo mission reports](docs/demo/demo.gif)
+
+
 ```console
 $ knowwise up ./contracts
 $ knowwise search limitation of liability

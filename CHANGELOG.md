@@ -4,7 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
-KnowWise 0.4.0. The index format is 4. An index from 0.3.0 or earlier is not rebuilt automatically. See [docs/migration-0.4.md](docs/migration-0.4.md). This version is not tagged and is not a GitHub release.
+## [0.4.0]
+
+KnowWise 0.4.0. The index format is 4. An index from 0.3.0 or earlier is not rebuilt automatically. See [docs/migration-0.4.md](docs/migration-0.4.md).
 
 On SWE-bench Lite localization (274 instances) file Acc@5 is 64.60 and function Acc@10 is 39.78. The original target of 72 was missed. That 64.60 result was accepted on 2026-12-09. See [docs/benchmark.md](docs/benchmark.md) and [docs/decisions.md](docs/decisions.md).
 
@@ -58,5 +60,6 @@ First public release.
 - Option structs (`UpdateOptions`, `SearchRequest`, `IndexOptions`, `RefreshOptions`, `ExtractOptions`) are exhaustive so `..Default::default()` works. A new field in one of them is a minor-version bump.
 - The on-disk index format is 3. Indexes from pre-release builds are rebuilt by the next `knowwise up`.
 
-[Unreleased]: https://github.com/esconsulting-io/knowwise/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/esconsulting-io/knowwise/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/esconsulting-io/knowwise/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/esconsulting-io/knowwise/releases/tag/v0.3.0

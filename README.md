@@ -92,10 +92,10 @@ Upgrading an index built by 0.3.0 is a reindex. The exact error and the command 
 
 ### Download a release
 
-Prebuilt binaries for Linux (static, x86_64 and aarch64) and macOS (x86_64 and Apple silicon) are attached to each [GitHub release](https://github.com/esconsulting-io/knowwise/releases), with a `SHA256SUMS.txt`. The latest tagged release is 0.3.0. Version 0.4.0 is the code-search release on this branch; it is not tagged until it is published.
+Prebuilt binaries for Linux (static, x86_64 and aarch64) and macOS (x86_64 and Apple silicon) are attached to each [GitHub release](https://github.com/esconsulting-io/knowwise/releases), with a `SHA256SUMS.txt`. The latest tagged release is 0.4.0.
 
 ```bash
-tar -xzf knowwise-v0.3.0-aarch64-apple-darwin.tar.gz
+tar -xzf knowwise-v0.4.0-aarch64-apple-darwin.tar.gz
 sudo mv knowwise /usr/local/bin/
 knowwise version
 ```

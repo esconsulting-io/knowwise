@@ -24,6 +24,16 @@ KnowWise walks a folder, extracts text with a position for each block, and store
 
 The index directory is mode `0700` on Unix. It contains a `.gitignore` of `*`. A world-readable directory and a network filesystem (Linux `/proc/mounts`: nfs, cifs, smb, sshfs, rclone, 9p) produce a warning. Writes stay inside the index directory.
 
+### Running without the extracted-document cache
+
+`knowwise up --no-store-text` skips the compressed document store. The
+Tantivy index still contains chunk text, so search can return snippets and
+full chunks. Keep the index as private as the documents it covers.
+
+`cat` needs the stored document and can fail when that cache is absent.
+To restore passage lookup, rebuild without `--no-store-text` using the same
+root, index directory, and other indexing options.
+
 ## Tokenizer
 
 Prose uses `en-v1`: Unicode word boundaries, lowercase, ASCII fold, English Snowball stem. Stopwords are kept. BM25 uses k1 = 1.2 and b = 0.75. On prose fields the boosts are title ×2, body ×1, path ×0.5, and a prose file never receives a code-field score, so those rankings match 0.3.0. Code-class files also use `code-v1` (no stem, whole identifier plus parts) and `path_v2`. The query is a disjunction-max of the prose side and the code side. The full scheme is in [code-search.md](code-search.md). There is no `QueryParser`. A query of only punctuation matches nothing. Literal and regex search is ripgrep, not a KnowWise query mode.

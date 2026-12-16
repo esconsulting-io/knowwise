@@ -94,11 +94,24 @@ Upgrading an index built by 0.3.0 is a reindex. The exact error and the command 
 
 Prebuilt binaries for Linux (static, x86_64 and aarch64) and macOS (x86_64 and Apple silicon) are attached to each [GitHub release](https://github.com/esconsulting-io/knowwise/releases), with a `SHA256SUMS.txt`. The latest tagged release is 0.4.0.
 
+Download the archive for your platform and `SHA256SUMS.txt` from the same
+release. For Apple silicon, verify the selected archive before extracting it.
+
 ```bash
-tar -xzf knowwise-v0.4.0-aarch64-apple-darwin.tar.gz
+archive=knowwise-v0.4.0-aarch64-apple-darwin.tar.gz
+awk -v archive="$archive" '$2 == archive' SHA256SUMS.txt | shasum -a 256 -c - &&
+  tar -xzf "$archive"
+```
+
+After the checksum reports `OK` and extraction finishes, install the binary.
+
+```bash
 sudo mv knowwise /usr/local/bin/
 knowwise version
 ```
+
+On Linux, use the matching `*-unknown-linux-musl.tar.gz` archive and replace
+`shasum -a 256 -c -` with `sha256sum -c -`.
 
 ### Build from source
 

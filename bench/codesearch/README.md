@@ -42,7 +42,9 @@ That downloads `czlll/SWE-bench_Lite` (rows whose `edit_functions` is non-empty:
 
 ## Score
 
-One worktree per repository is reused. Each instance is `git checkout --detach` at `base_commit`, then `knowwise up` (incremental, so later instances of the same repo update the previous index) and `knowwise search --no-refresh --limit 200`. The query is the issue text, cut at 4,000 characters. A crash resumes from `results/<name>.partial.jsonl` next to `--out`. Delete that partial file to start over.
+One worktree per repository is reused. Each instance is `git checkout --detach` at `base_commit`, then `knowwise up` (incremental, so later instances of the same repo update the previous index) and `knowwise search --no-refresh --limit 200`. The query is the issue text, cut at 4,000 characters. A rerun resumes from the `.partial.jsonl` file next to `--out` (for example, `results/b3.partial.jsonl` for `results/b3.json`).
+
+Resume with the same binary, dataset, and ranking flags. The partial file caches results by instance ID. A new `--label` or a change to `--skip-rg` or `--skip-bm25` leaves those cached rows in place. Use a fresh `--out` and separate `--work` when comparing binaries, datasets, or settings so you start with fresh results and indexes.
 
 The run also ranks the same trees with:
 

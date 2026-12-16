@@ -78,11 +78,10 @@ knowwise cat src/query.py::Query.add_q
 
 When stdout is not a terminal, commands print versioned JSON. Schemas are in [`schemas/`](schemas). `--format` selects `human`, `text`, `md`, `json`, or `jsonl`.
 
-A `--format text` hit is one line:
-
-```text
-score  path:line_start-line_end  kind symbol(signature)
-```
+With `--format text`, search emits one tab-separated row per hit. The five
+columns are score, path, locator, hit ID, and snippet. Use the hit ID in the
+fourth column to fetch that passage with `knowwise cat`. The terminal-oriented
+`human` format prints a separate snippet line.
 
 Upgrading an index built by 0.3.0 is a reindex. The exact error and the command are in [docs/migration-0.4.md](docs/migration-0.4.md).
 

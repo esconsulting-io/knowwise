@@ -169,10 +169,13 @@ There is no exact, regex, or phrase syntax in the query language. A dotted name 
 
 `find` (`find_symbol` over MCP) searches the symbol field and returns definitions only. `outline` reads one file and runs the scanner. It does not need the symbol to have been the top search hit. `cat` accepts `path::Class.method` as well as a hit id and `path#line=N`.
 
-`--format text` prints:
+`--format text` prints five tab-separated columns per hit.
+
+For a code hit, the locator can include the symbol kind and path, for example
+`line:5 method Query.add_q`. Those are part of the locator column.
 
 ```text
-score	path:line_start-line_end	kind	symbol(signature)	hit_id	snippet
+score\tpath\tlocator\thit_id\tsnippet
 ```
 
 ## Index format 4

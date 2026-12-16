@@ -12,10 +12,12 @@ knowwise up --rebuild
 
 `--rebuild` deletes the old index data and indexes the folder from scratch. There is no in-place upgrade. On a tree of about 10,000 small files that takes roughly the same time as the first `knowwise up` (about 7 seconds on a 4-core container).
 
-If you keep the index somewhere else with `--index-dir` or `KNOWWISE_INDEX_DIR`, pass the same flag:
+Use the same indexing options as the old build if you want to keep its scope. For example, repeat `--hidden`, `--types`, or any ignore settings you passed to `up`. The rebuild uses the options on the new command.
+
+If you keep the index somewhere else, preserve its `--index-dir` argument or `KNOWWISE_INDEX_DIR` environment value. Pass the source folder as the positional argument to `up`. This example keeps an external index and includes hidden files:
 
 ```bash
-knowwise --index-dir /var/indexes/notes up --rebuild ~/notes
+knowwise --index-dir /var/indexes/notes up --rebuild --hidden ~/notes
 ```
 
 ## What you see if you skip that
@@ -37,7 +39,7 @@ When the output is JSON, or when an MCP tool hits the same index, the body is `k
 }
 ```
 
-`<path>` in the message is the index directory. The path in the command is the folder that was indexed.
+`<path>` in the message is the index directory. The path in the command is the folder that was indexed. When the error suggests a rebuild for an external index, add the index location and any original indexing options as shown above.
 
 A *newer* index than this binary understands is also exit 4, and is never rebuilt.
 

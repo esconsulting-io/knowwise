@@ -171,12 +171,12 @@ There is no exact, regex, or phrase syntax in the query language. A dotted name 
 
 `--format text` prints five tab-separated columns per hit.
 
+For a code hit, the locator can include the symbol kind and path, for example
+`line:5 method Query.add_q`. Those are part of the locator column.
+
 ```text
 score\tpath\tlocator\thit_id\tsnippet
 ```
-
-For a code hit, the locator can include the symbol kind and path, for example
-`line:5 method Query.add_q`. Those are part of the locator column.
 
 ## Index format 4
 

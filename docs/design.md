@@ -91,6 +91,15 @@ If a downstream reader closes stdout early, the CLI stops writing and keeps the 
 
 Skips (legacy, unsupported, too large, encrypted, ignored secret) are not failures. Corrupt, timeout, resource limit, panic, permission, and I/O are failures.
 
+### Checking an index build in automation
+
+Run `knowwise --format json up --strict` when a file extraction failure should
+fail the job. Exit 6 means at least one file failed. The command still writes
+an update report and successful files can already be committed and searchable.
+Read `files_failed` and the per-path `outcomes` in the report before deciding
+whether to publish a result or retry the build. Expected skips are counted
+separately in `files_skipped`.
+
 ## MCP
 
 `knowwise mcp` serves the official `rmcp` stdio transport. Tools run on `spawn_blocking` and call the library. The server keeps the index open. There is no HTTP listener. A failed tool call returns a tool result with `isError: true` and a `knowwise.error/v1` body; JSON-RPC errors are only for the server failing. `search` accepts `limit` (1-1000), `offset`, `types`, `paths`, `lang`, `kind`, and `context_lines`. `find_symbol` and `outline` are the definition lookup and the per-file symbol list. Tool descriptions tell the agent to use ripgrep for a literal string or a regex. Each call stops when the client cancels it or the transport closes. The server reports the crate version. The `extract` tool calls `Index::extract_file`: the path resolves against the root, and paths outside it (also through a symlink), the index directory, secret names, default-ignored directories, non-regular files, and files over `max_file_size` are refused. The CLI `extract` command is not confined. The `index` tool and search refresh use `options.json`.

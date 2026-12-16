@@ -132,7 +132,7 @@ claude mcp add knowwise -- knowwise --root ~/src/project mcp
 }
 ```
 
-The tools are `search`, `find_symbol`, `outline`, `cat`, `extract`, `status`, and `index`.
+The tools are `search`, `find_symbol`, `outline`, `cat`, `extract`, `status`, and `index`. See the [MCP guide](docs/mcp.md) for tool arguments and when each tool refreshes the index.
 
 KnowWise is ranked keyword search. Give an identifier whole (`getPrimAtPath`) or in parts (`get prim at path`). For a literal string or a regex, run ripgrep:
 

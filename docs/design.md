@@ -52,6 +52,18 @@ no KnowWise index found for <root> (looked for .knowwise/ in this directory and 
 
 When stdout is JSON the same failure is `knowwise.error/v1` with `"error": "no_index"`.
 
+For automation, inspect the JSON freshness fields before treating matches as
+current. With `--no-refresh`, the existing index is searched without a
+freshness check and `stale` is `null`. Use `--refresh-timeout 0` to check
+whether files changed while leaving the index unchanged for extraction. If
+changes need indexing, the response can still contain existing hits with
+`stale: true` and `refresh.status: partial`. A normal search can then refresh
+the index and return `stale: false`.
+
+```bash
+knowwise --format json search --refresh-timeout 0 'quarterly forecast'
+```
+
 ## What gets indexed
 
 Text, Markdown, CSV, and TSV are read as text. HTML is visible text plus a GitHub-flavored table on extract. A hidden void element (`<img aria-hidden="true">`) hides only itself; a hidden element hides its whole subtree, including nested elements of the same name. Markdown heading lines are counted incrementally; setext underlines and closing `#` runs are not text, and `# ...` inside a code fence is not a heading or a title. DOCX paragraphs are numbered in body order. Text comes from `w:t` runs only, with their whitespace, so field codes (`w:instrText`) are not indexed and a space stored as its own run is kept. Entity and character references (`&amp;`, `&#8217;`) are resolved. A paragraph styled `Title`, `Heading1`-`Heading9`, or with an outline level is a heading; it sets the heading path and starts a new container. Nested tables report the outer cell. A `page_hint` is set only when a rendered or explicit page break was seen, and it is marked approximate. PPTX follows `presentation.xml` order; without a slide list, slide parts are ordered by number and masters and layouts are skipped. Shapes are sorted title placeholder first, then position. Speaker notes, headers, footers, and footnotes are indexed. Comments and tracked deletions are not, unless `--include comments,deletions`. Insertions are indexed.

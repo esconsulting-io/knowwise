@@ -148,6 +148,22 @@ Inside the prose side, boosts are the 0.3.0 values: body ×1, title ×2, path ×
 
 Test paths are multiplied by 0.4 after that score. Ordering is still score, then path, then chunk ordinal.
 
+### Paging by document
+
+Search normally returns matching chunks, so several hits can have the same
+path. Add `--dedupe-docs` to keep the highest-ranked chunk for each
+document before pagination. The offset is zero-based and counts the
+remaining hits after deduplication.
+
+```bash
+knowwise --format json search --no-refresh --dedupe-docs --limit 10 'deployment checklist'
+knowwise --format json search --no-refresh --dedupe-docs --limit 10 --offset 10 'deployment checklist'
+```
+
+Keep the query, filters, and deduplication setting the same on each page.
+Use an unchanged index for the sequence. `--no-refresh` prevents these
+searches from refreshing it, while other commands can still update it.
+
 ### Long queries
 
 Issue text and stack traces are hundreds of words. KnowWise caps the query at 48 terms after deduplication. Identifier-shaped terms (camelCase, snake_case, dotted names, backticks, paths, `file:line` frames) are kept first and weighted ×2.5. Very common English words are dropped once the query is already long, and otherwise weighted ×0.25. Short queries keep every term, including common words, so `search liability` is unchanged.

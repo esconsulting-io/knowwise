@@ -125,6 +125,21 @@ The locator for those chunks is `Code`:
 
 `Text`, `Markdown`, `Html`, `Pdf`, `Docx`, and `Pptx` locators are unchanged. JSON consumers that ignore unknown locator kinds keep working. `kind_name` is the symbol kind; the locator's `kind` stays `code` so it does not collide with `function` or `class` as a document kind.
 
+### Snippet text and citation range
+
+The `snippet` and the citation range have separate controls. Use one of
+`--snippet-chars`, `--snippet-lines`, or `--full-chunk` to choose the text
+shown in the result. `--context-lines` limits the source-line window used to
+locate matches. The result can use fewer lines when the matching terms fit
+in a smaller window. A full snippet can therefore cover more lines than the
+returned locator.
+
+```bash
+knowwise --format json search --full-chunk --context-lines 4 'forecast margin'
+```
+
+Use the hit's locator for the citation and its snippet for reading context.
+
 ## Fields and ranking
 
 New tantivy fields:

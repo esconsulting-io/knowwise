@@ -175,6 +175,21 @@ There is no exact, regex, or phrase syntax in the query language. A dotted name 
 score	path:line_start-line_end	kind	symbol(signature)	hit_id	snippet
 ```
 
+## Fetching multiple passages
+
+When `cat` receives `-` or no reference argument, it reads one reference per
+nonempty line from stdin. Use `--format jsonl` when a downstream reader needs
+one JSON object per passage.
+
+```bash
+printf '%s\n' 'query.py::Query.add_q' 'query.py#line=3' |
+  knowwise --root ~/src/project --format jsonl cat -
+```
+
+Both lines use the `knowwise.cat/v1` schema. With `--format json`, one
+reference produces an object and multiple references produce an array in input
+order.
+
 ## Index format 4
 
 `INDEX_FORMAT` is 4. The fingerprint adds the analyzer ids (`en-v1`, `code-v1`, `path_v2`), the routing-table version, and the scanner version. A fingerprint change inside format 4 still rebuilds on the next `up`. A format older than 4 does not: the process exits 4 with the message in [migration-0.4.md](migration-0.4.md) until `knowwise up --rebuild`.

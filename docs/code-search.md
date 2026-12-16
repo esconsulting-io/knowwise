@@ -66,6 +66,20 @@ The extension, or a well-known filename such as `Makefile`, picks the keyword ta
 
 `knowwise formats` lists the prose allowlist and the routing rules. `knowwise status` counts files by class (`prose` and `code`). `knowwise route PATH` prints the class, the language, the chunker (`prose`, `symbols`, or `generic`), and the reason. `extract --explain-route` adds the same object to the JSON document.
 
+### Filtering paths and document types
+
+`--path` matches paths relative to the indexed root. Quote glob patterns so
+KnowWise receives them without shell expansion. Repeat `--path` to match
+any of several patterns. When you also pass `--type`, a result must match
+one of the paths and one of the listed types.
+
+```bash
+knowwise search 'deployment checklist' \
+  --path 'guides/**' --path 'runbooks/**' --type markdown,text
+```
+
+Use `knowwise formats` to see the available document types.
+
 ## Analyzers
 
 ### `en-v1` (prose, and the safety net)

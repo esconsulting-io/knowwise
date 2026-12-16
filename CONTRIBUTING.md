@@ -12,7 +12,9 @@ Thanks for helping. Bug reports, fixes, documentation, and new extractors are al
 
 You need Rust 1.89 or newer. `rust-toolchain.toml` selects the stable toolchain with `rustfmt` and `clippy`.
 
-These are the checks CI runs. A pull request should pass all of them:
+On a ready-for-review pull request with code changes, the [CI workflow](.github/workflows/ci.yml) runs the Linux checks below. The workflow ignores Markdown-only changes and changes confined to `docs/`. The regular macOS and Windows test jobs run on `main` pushes and manual dispatches.
+
+Run these checks locally for changes to Rust code:
 
 ```bash
 cargo fmt --all -- --check
@@ -24,7 +26,7 @@ cargo build -p knowwise-core --example embed
 cargo check --manifest-path fuzz/Cargo.toml
 ```
 
-CI also checks the minimum Rust version (`cargo +1.89 check --workspace --all-targets --locked`), runs [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) for licenses and advisories, and runs [`cargo-semver-checks`](https://github.com/obi1kenobi/cargo-semver-checks) on `knowwise-core` against `main`.
+CI also checks the minimum Rust version (`cargo +1.89 check --workspace --all-targets --locked`), builds and smoke-tests a static Linux musl binary, runs [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) for licenses and advisories, and runs [`cargo-semver-checks`](https://github.com/obi1kenobi/cargo-semver-checks) on `knowwise-core` against `main`.
 
 ## Test fixtures
 

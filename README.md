@@ -4,7 +4,7 @@
 
 ```console
 $ knowwise up ./contracts
-$ knowwise search limitation of liability
+$ knowwise --root ./contracts search limitation of liability
 8.350   guide.md
   Liability The markdown indemnification cap is forty dollars.
 6.858   contract.docx
@@ -47,17 +47,27 @@ People and agents who already have the files locally and want the right page or 
 
 ## Usage
 
-Index a folder, then search it. `search` looks for `.knowwise` in the current directory and its parents, the way git looks for `.git`.
+Index the folder, then use `--root` to search it from another directory. Inside that
+folder or one of its subdirectories, KnowWise finds the nearest `.knowwise`
+automatically.
 
 ```bash
 knowwise up ~/notes
-knowwise search quarterly revenue forecast
-knowwise search liability --type pdf,docx
+knowwise --root ~/notes search quarterly revenue forecast
+knowwise --root ~/notes search liability --type pdf,docx
+knowwise --root ~/notes cat 'guide.md#line=10'
+```
+
+For code, index the checkout from its root. Run `outline` there so the source
+path resolves from the current directory.
+
+```bash
+cd ~/src/project
+knowwise up
 knowwise search getPrimAtPath --lang python --kind definition
 knowwise find Query.add_q --lang python
 knowwise outline django/db/models/sql/query.py
-knowwise cat guide.md#line=10
-knowwise cat src/query.py::Query.add_q
+knowwise cat 'django/db/models/sql/query.py::Query.add_q'
 ```
 
 `search -` reads one query from stdin. With no keywords, search does not read stdin.

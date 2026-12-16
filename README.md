@@ -180,7 +180,7 @@ KnowWise decides from the bytes whether a file is text. A short allowlist of rea
 | Markdown, HTML, plain prose | line, and a heading path when there is one |
 | Source and other code-like text | line range and symbol, when the scanner finds a definition |
 
-Scanned PDFs, encrypted files, legacy `.doc` and `.ppt`, spreadsheets, and archives are reported and skipped. Secrets (`.env`, `*.pem`, `id_rsa*`, `credentials*.json`) are skipped unless you re-include them. Generated files, lockfiles, minified bundles, and `vendor/`, `dist/`, and `build/` are skipped unless you pass `--include-generated` or turn off the default ignores.
+Scanned PDFs, encrypted files, legacy `.doc` and `.ppt`, spreadsheets, and archives are reported and skipped. Secrets (`.env`, `*.pem`, `id_rsa*`, `credentials*.json`) are skipped unless you re-include them. Generated files, lockfiles, and minified bundles are skipped unless you pass `--include-generated`. For directory exclusions such as `vendor/`, `dist/`, and `build/`, see [generated file and directory ignores](docs/code-search.md#generated-vendor-minified).
 
 The rules, with the reasons, are in [docs/code-search.md](docs/code-search.md). `knowwise formats` prints the allowlist and the ignores. `knowwise route PATH` prints the decision for one file.
 

@@ -54,7 +54,13 @@ Skipped by default, with a reason on the update report:
 - a header containing `@generated` or `Code generated` together with `DO NOT EDIT`
 - minified text: average line length over about 1,000 characters, or any line over 100,000 characters
 
-`--include-generated` puts the file-level skips back. `.knowwiseignore` can re-include a directory. `.gitignore` is still respected.
+`--include-generated` includes generated files in directories that KnowWise already walks. To include a built-in ignored directory such as `vendor/` while keeping the other built-in ignores, add a targeted exception to `.knowwiseignore`:
+
+```gitignore
+!vendor/
+```
+
+Use both settings if the directory contains minified files or lockfiles you need to search. Version-control ignore rules still apply. `--no-default-ignores` disables the built-in secret-name exclusions too, so prefer a targeted exception when you only need one directory.
 
 Test files are indexed and demoted at query time (score ×0.4), not dropped. `--no-demote-tests` turns that off. A test path is `tests/`, `test/`, `__tests__/`, `test_*.py`, `*_test.py`, `*_test.go`, `*_test.rs`, `*.test.js`, `*.spec.js`, `*.spec.ts`, and `*_spec.rb`.
 

@@ -613,3 +613,97 @@ fn find_applies_symbol_kind_before_limiting_results() {
     drop(index);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn outline_and_named_cat_use_indexed_logical_lines_for_all_newline_forms() {
+    const SOURCE: &str = "def first():\n    message = \"café ☕\"\n    left = 1\n    return message, left\n\ndef second():\n    message = \"naïve\"\n    right = 2\n    return message, right\n\n\n";
+    let cr = SOURCE.replace('\n', "\r");
+    let mixed: String = SOURCE
+        .split_inclusive('\n')
+        .enumerate()
+        .map(|(index, line)| {
+            format!(
+                "{}{}",
+                line.strip_suffix('\n').unwrap_or(line),
+                ["\r\n", "\r", "\n"][index % 3]
+            )
+        })
+        .collect();
+    let mut utf16_le = vec![0xff, 0xfe];
+    utf16_le.extend(cr.encode_utf16().flat_map(u16::to_le_bytes));
+    let mut utf16_be = vec![0xfe, 0xff];
+    utf16_be.extend(cr.encode_utf16().flat_map(u16::to_be_bytes));
+    let fixtures = [
+        ("lf", SOURCE.as_bytes().to_vec()),
+        ("crlf", SOURCE.replace('\n', "\r\n").into_bytes()),
+        ("cr", cr.into_bytes()),
+        ("mixed", mixed.into_bytes()),
+        ("utf16le-cr", utf16_le),
+        ("utf16be-cr", utf16_be),
+    ];
+    for (label, bytes) in fixtures {
+        let root = temp_dir(label);
+        let path = root.join("app.py");
+        fs::write(&path, &bytes).unwrap();
+        let index = build(&root, UpdateOptions::default());
+        let version = fs::read(index.index_dir().join("VERSION")).unwrap();
+        let outline = index.outline("app.py").unwrap();
+        assert_eq!(outline.symbols.len(), 2, "{label}: {:?}", outline.symbols);
+        for (name, start, end) in [("first", 1, 5), ("second", 6, 9)] {
+            let symbol = outline
+                .symbols
+                .iter()
+                .find(|symbol| symbol.symbol == name)
+                .unwrap();
+            assert_eq!(
+                (symbol.line_start, symbol.line_end),
+                (start, end),
+                "{label}"
+            );
+            assert!(!symbol.signature.contains('\r'));
+            let found = index
+                .find_symbol(name, Some("function"), Some("python"), &[])
+                .unwrap();
+            assert_eq!(found.hits.len(), 1, "{label}: {name}");
+            assert_eq!(found.hits[0].line_start, start);
+            assert!(found.hits[0].line_end >= start && found.hits[0].line_end <= end);
+            let search = search_disabled(&index, name);
+            let hit = search
+                .hits
+                .iter()
+                .find(|hit| hit.symbol.as_deref() == Some(name))
+                .unwrap();
+            let by_hit = index.cat(&CatRef::HitId(hit.hit_id.clone()), 0).unwrap();
+            let by_name = index
+                .cat(
+                    &CatRef::Symbol {
+                        path: "app.py".into(),
+                        symbol: name.into(),
+                    },
+                    0,
+                )
+                .unwrap();
+            assert_eq!(by_hit.locator, by_name.locator, "{label}: {name}");
+            assert_eq!(by_hit.markdown, by_name.markdown);
+            assert!(
+                matches!(&by_name.locator, Locator::Code { line_start, line_end, symbol_path, .. }
+                if *line_start == start && *line_end == end && symbol_path == name)
+            );
+            assert!(
+                matches!(&hit.locator, Locator::Code { line_start, line_end, symbol_path, .. }
+                if *line_start == start && *line_end >= start && *line_end <= end && symbol_path == name)
+            );
+        }
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "source bytes changed for {label}"
+        );
+        assert_eq!(
+            fs::read(index.index_dir().join("VERSION")).unwrap(),
+            version
+        );
+        drop(index);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

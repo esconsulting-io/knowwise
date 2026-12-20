@@ -20,7 +20,7 @@ pub fn normalize_text(input: &str) -> String {
     expanded.nfc().collect()
 }
 
-fn normalize_newlines(input: &str) -> String {
+pub(crate) fn normalize_newlines(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {

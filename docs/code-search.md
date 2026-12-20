@@ -167,7 +167,7 @@ There is no exact, regex, or phrase syntax in the query language. A dotted name 
 | `parent` | the enclosing symbol path, when present |
 | `symbol_source` | `scanner` |
 
-`find` (`find_symbol` over MCP) searches the symbol field and returns definitions only. `outline` reads one file and runs the scanner. It does not need the symbol to have been the top search hit. `cat` accepts `path::Class.method` as well as a hit id and `path#line=N`.
+`find` (`find_symbol` over MCP) searches the symbol field and returns definitions only. `outline` reads one file, decodes it and normalizes LF/CRLF/CR source lines before running the scanner, without rewriting the file. It does not need the symbol to have been the top search hit. `cat` accepts `path::Class.method` as well as a hit id and `path#line=N`.
 
 `--format text` prints:
 

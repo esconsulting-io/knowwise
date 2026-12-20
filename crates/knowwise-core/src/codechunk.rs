@@ -122,6 +122,8 @@ struct Piece {
     line_start: u32,
     line_end: u32,
     symbol_path: String,
+    // Original declaration start, unchanged when this definition is split.
+    definition_start: u32,
     kind: String,
     signature: String,
     parent: String,
@@ -155,6 +157,7 @@ fn symbol_chunks(
                 line_start: start,
                 line_end: end,
                 symbol_path: sym.path.clone(),
+                definition_start: sym.line_start,
                 kind: sym.kind.clone(),
                 signature: sym.signature.clone(),
                 parent: sym.parent.clone().unwrap_or_default(),
@@ -260,6 +263,9 @@ fn merge_tiny(pieces: &mut Vec<Piece>) {
     while i < pieces.len() {
         let mut cur = pieces[i].clone();
         while i + 1 < pieces.len()
+            && cur.definition_start == pieces[i + 1].definition_start
+            && cur.symbol_path == pieces[i + 1].symbol_path
+            && cur.kind == pieces[i + 1].kind
             && token_count(&cur.text) < 8
             && token_count(&pieces[i + 1].text) < 8
             && token_count(&cur.text) + token_count(&pieces[i + 1].text) <= CHUNK_MAX_TOKENS

@@ -613,3 +613,110 @@ fn find_applies_symbol_kind_before_limiting_results() {
     drop(index);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn markdown_heading_paths_follow_levels_not_vector_positions() {
+    let root = temp_dir("markdown-heading-paths");
+    let path = root.join("guide.md");
+    fs::write(
+        &path,
+        "# Root\n### Branch\n#### Leaf\n### Peer\nbody\n## Section\n# Other\n#### Deep\n",
+    )
+    .unwrap();
+    let document =
+        knowwise_core::extract(&path, &knowwise_core::ExtractOptions::default()).unwrap();
+    let expected = [
+        vec!["Root"],
+        vec!["Root", "Branch"],
+        vec!["Root", "Branch", "Leaf"],
+        vec!["Root", "Peer"],
+        vec!["Root", "Peer"],
+        vec!["Root", "Section"],
+        vec!["Other"],
+        vec!["Other", "Deep"],
+    ];
+    assert_eq!(document.blocks.len(), expected.len());
+    for (block, heading_path) in document.blocks.iter().zip(expected) {
+        assert_eq!(block.heading_path, heading_path);
+        if let Locator::Markdown {
+            heading_path: locator_path,
+            ..
+        } = &block.locator
+        {
+            assert_eq!(locator_path, &heading_path);
+        } else {
+            panic!("expected a Markdown locator");
+        }
+        assert_eq!(block.container, format!("md:{}", heading_path.join(" / ")));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn docx_heading_paths_follow_levels_not_vector_positions() {
+    use std::io::Write;
+
+    let root = temp_dir("docx-heading-paths");
+    let path = root.join("guide.docx");
+    let paragraphs = [
+        (Some(1), "Root"),
+        (Some(3), "Branch"),
+        (Some(4), "Leaf"),
+        (Some(3), "Peer"),
+        (None, "body"),
+        (Some(2), "Section"),
+        (Some(1), "Other"),
+        (Some(4), "Deep"),
+    ];
+    let mut xml = String::from(
+        "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>",
+    );
+    for (level, text) in paragraphs {
+        xml.push_str("<w:p>");
+        if let Some(level) = level {
+            xml.push_str(&format!(
+                "<w:pPr><w:pStyle w:val=\"Heading{level}\"/></w:pPr>"
+            ));
+        }
+        xml.push_str(&format!("<w:r><w:t>{text}</w:t></w:r></w:p>"));
+    }
+    xml.push_str("</w:body></w:document>");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("[Content_Types].xml", options).unwrap();
+    zip.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#).unwrap();
+    zip.start_file("_rels/.rels", options).unwrap();
+    zip.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).unwrap();
+    zip.start_file("word/document.xml", options).unwrap();
+    zip.write_all(xml.as_bytes()).unwrap();
+    zip.finish().unwrap();
+    let document =
+        knowwise_core::extract(&path, &knowwise_core::ExtractOptions::default()).unwrap();
+    let expected = [
+        vec!["Root"],
+        vec!["Root", "Branch"],
+        vec!["Root", "Branch", "Leaf"],
+        vec!["Root", "Peer"],
+        vec!["Root", "Peer"],
+        vec!["Root", "Section"],
+        vec!["Other"],
+        vec!["Other", "Deep"],
+    ];
+    assert_eq!(document.blocks.len(), expected.len());
+    for (index, (block, heading_path)) in document.blocks.iter().zip(expected).enumerate() {
+        assert_eq!(block.heading_path, heading_path);
+        if let Locator::Docx {
+            paragraph_start,
+            paragraph_end,
+            ..
+        } = &block.locator
+        {
+            assert_eq!(*paragraph_start, index as u32 + 1);
+            assert_eq!(*paragraph_end, index as u32 + 1);
+        } else {
+            panic!("expected a DOCX locator");
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}

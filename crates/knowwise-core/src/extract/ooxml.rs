@@ -151,6 +151,7 @@ struct WordState<'a> {
     cell_depth: u32,
     heading_seq: u32,
     heading_path: Vec<String>,
+    heading_levels: Vec<u8>,
 }
 
 impl<'a> WordState<'a> {
@@ -174,6 +175,7 @@ impl<'a> WordState<'a> {
             cell_depth: 0,
             heading_seq: 0,
             heading_path: Vec::new(),
+            heading_levels: Vec::new(),
         }
     }
 
@@ -308,8 +310,11 @@ impl<'a> WordState<'a> {
                 .filter(|_| table.is_none() && self.part == "body");
             let kind = if let Some(level) = heading {
                 self.heading_seq += 1;
-                self.heading_path
-                    .truncate(usize::from(level.saturating_sub(1)));
+                while self.heading_levels.last().is_some_and(|old| *old >= level) {
+                    self.heading_levels.pop();
+                    self.heading_path.pop();
+                }
+                self.heading_levels.push(level);
                 self.heading_path.push(text.clone());
                 BlockKind::Heading { level }
             } else {

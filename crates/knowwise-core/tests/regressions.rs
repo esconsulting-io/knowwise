@@ -613,3 +613,101 @@ fn find_applies_symbol_kind_before_limiting_results() {
     drop(index);
     fs::remove_dir_all(root).unwrap();
 }
+
+fn check_html_list_scope(fragment: &str, expected: &[(&str, bool)]) {
+    let root = temp_dir("html-list-scope");
+    let path = root.join("document.html");
+    fs::write(
+        &path,
+        format!("<!doctype html><html><body>{fragment}</body></html>"),
+    )
+    .unwrap();
+    let document =
+        knowwise_core::extract(&path, &knowwise_core::ExtractOptions::default()).unwrap();
+    assert_eq!(document.blocks.len(), expected.len());
+    for (block, (text, list_item)) in document.blocks.iter().zip(expected) {
+        assert_eq!(&block.text, text);
+        assert_eq!(
+            matches!(block.kind, knowwise_core::BlockKind::ListItem),
+            *list_item,
+            "{block:?}"
+        );
+        if !list_item {
+            assert!(matches!(block.kind, knowwise_core::BlockKind::Paragraph));
+        }
+    }
+    let markdown = knowwise_core::to_markdown(&document);
+    assert!(!markdown.contains("- After list"), "{markdown}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn omitted_unordered_list_item_end_tags_do_not_leak_into_paragraphs() {
+    check_html_list_scope(
+        "<ul><li>First<li>Second</ul><p>After list</p>",
+        &[("First", true), ("Second", true), ("After list", false)],
+    );
+}
+
+#[test]
+fn omitted_ordered_list_item_end_tags_do_not_leak_into_paragraphs() {
+    check_html_list_scope(
+        "<ol><li>First<li>Second</ol><p>After list</p>",
+        &[("First", true), ("Second", true), ("After list", false)],
+    );
+}
+
+#[test]
+fn omitted_menu_list_item_end_tags_do_not_leak_into_paragraphs() {
+    check_html_list_scope(
+        "<menu><li>First<li>Second</menu><p>After list</p>",
+        &[("First", true), ("Second", true), ("After list", false)],
+    );
+}
+
+#[test]
+fn closed_html_list_items_keep_their_existing_kinds() {
+    for tag in ["ul", "ol", "menu"] {
+        check_html_list_scope(
+            &format!("<{tag}><li>First</li><li>Second</li></{tag}><p>After list</p>"),
+            &[("First", true), ("Second", true), ("After list", false)],
+        );
+    }
+}
+
+#[test]
+fn nested_html_lists_restore_the_outer_list_scope() {
+    check_html_list_scope(
+        "<ul><li>Outer<ol><li>Inner</ol>Outer tail<li>Peer</ul><p>After list</p>",
+        &[
+            ("Outer", true),
+            ("Inner", true),
+            ("Outer tail", true),
+            ("Peer", true),
+            ("After list", false),
+        ],
+    );
+}
+
+#[test]
+fn consecutive_html_lists_leave_intervening_paragraphs_alone() {
+    check_html_list_scope(
+        "<ul><li>First</ul><p>Between</p><ol><li>Second</ol><p>After list</p>",
+        &[
+            ("First", true),
+            ("Between", false),
+            ("Second", true),
+            ("After list", false),
+        ],
+    );
+}
+
+#[test]
+fn anonymous_text_around_html_lists_stays_outside_the_list() {
+    for tag in ["ul", "ol", "menu"] {
+        check_html_list_scope(
+            &format!("Intro<{tag}><li>First</li></{tag}>After list"),
+            &[("Intro", false), ("First", true), ("After list", false)],
+        );
+    }
+}

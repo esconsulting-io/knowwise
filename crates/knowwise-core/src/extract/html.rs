@@ -136,9 +136,6 @@ pub fn extract_html_bytes(bytes: &[u8]) -> Extraction {
                             heading_level,
                             offsets_ok,
                         );
-                        if name == "li" {
-                            list_depth += 1;
-                        }
                         if name == "tr" && table_depth > 0 {
                             row += 1;
                             col = 0;
@@ -183,7 +180,23 @@ pub fn extract_html_bytes(bytes: &[u8]) -> Extraction {
                         }
                         in_cell = true;
                     }
-                    "ul" | "ol" => list_depth += 1,
+                    "ul" | "ol" | "menu" => {
+                        flush(
+                            &mut acc,
+                            &mut doc,
+                            &heading,
+                            in_cell,
+                            table_index,
+                            row,
+                            col,
+                            list_depth,
+                            heading_level,
+                            offsets_ok,
+                        );
+                        // Only list containers set the scope: li end tags can
+                        // be omitted before siblings or the end of their list.
+                        list_depth += 1;
+                    }
                     _ => {}
                 }
             }
@@ -252,7 +265,7 @@ pub fn extract_html_bytes(bytes: &[u8]) -> Extraction {
                         table_depth = table_depth.saturating_sub(1);
                         in_cell = false;
                     }
-                    "ul" | "ol" | "li" => {
+                    "ul" | "ol" | "menu" | "li" => {
                         flush(
                             &mut acc,
                             &mut doc,
@@ -265,7 +278,9 @@ pub fn extract_html_bytes(bytes: &[u8]) -> Extraction {
                             heading_level,
                             offsets_ok,
                         );
-                        list_depth = list_depth.saturating_sub(1);
+                        if name != "li" {
+                            list_depth = list_depth.saturating_sub(1);
+                        }
                     }
                     "p" | "div" | "section" | "article" | "tr" => {
                         flush(

@@ -384,6 +384,9 @@ impl Index {
                 continue;
             }
             if cand.size > opts.max_file_size {
+                if manifest.docs.contains_key(&cand.rel_path) {
+                    pending_delete.push(cand.rel_path.clone());
+                }
                 push_outcome(
                     &mut report,
                     &cand.rel_path,

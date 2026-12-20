@@ -190,8 +190,14 @@ impl Index {
             });
         }
         let fields = fields_of(build_schema());
-        if version.format != INDEX_FORMAT || version.tokenizer != TOKENIZER_ID {
-            // Leave it closed. Format 4 tokenizer drift still auto-rebuilds.
+        let mut indexed_options = UpdateOptions::default();
+        if let Some(saved) = store::read_options(&index_dir) {
+            saved.apply_to(&mut indexed_options);
+        }
+        let fingerprint_drift = version.fingerprint != config_fingerprint(&indexed_options);
+        if version.format != INDEX_FORMAT || version.tokenizer != TOKENIZER_ID || fingerprint_drift
+        {
+            // Leave it closed. Format 4 tokenizer/layout drift still auto-rebuilds.
             // An older format does not: `update` returns the migration error
             // until the caller passes `--rebuild`.
             let legacy = if version.format < INDEX_FORMAT {

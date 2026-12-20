@@ -62,6 +62,8 @@ Test files are indexed and demoted at query time (score ×0.4), not dropped. `--
 
 The extension, or a well-known filename such as `Makefile`, picks the keyword table for the symbol scanner. Files with no table use the generic rules. Shebang detection is not in this version.
 
+Recognized source paths retain their source text when a string or comment contains HTML markup. Binary and document-container signatures still take priority. Explicit HTML extensions and content-detected HTML with an unknown extension keep visible-text extraction.
+
 ### Seeing the decision
 
 `knowwise formats` lists the prose allowlist and the routing rules. `knowwise status` counts files by class (`prose` and `code`). `knowwise route PATH` prints the class, the language, the chunker (`prose`, `symbols`, or `generic`), and the reason. `extract --explain-route` adds the same object to the JSON document.

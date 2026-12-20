@@ -52,6 +52,117 @@ fn write_later(path: &Path, body: &str) {
     file.set_modified(later).unwrap();
 }
 
+const HTML_SOURCE: &str = "def render_page(title, greeting, footer):\n    \"\"\"Render a complete document with a title, greeting, and footer.\n\n    Keep the source function searchable even when its template contains HTML.\n    \"\"\"\n    template = \"<html><head><title>Page</title></head><body>Welcome</body></html>\"\n    page = template.replace(\"Page\", title)\n    page = page.replace(\"Welcome\", greeting)\n    return page + footer\n";
+
+#[test]
+fn html_templates_remain_searchable_source_after_reopen() {
+    let root = temp_dir("html-source");
+    fs::write(root.join("render.py"), HTML_SOURCE).unwrap();
+    fs::write(
+        root.join(".hidden.py"),
+        HTML_SOURCE.replace("render_page", "hidden_page"),
+    )
+    .unwrap();
+    let opts = UpdateOptions {
+        hidden: true,
+        max_file_size: 2048,
+        ..UpdateOptions::default()
+    };
+    let index = build(&root, opts);
+    let directory = index.index_dir().to_path_buf();
+    let version = fs::read(directory.join("VERSION")).unwrap();
+    drop(index);
+    let index = Index::open(IndexLocation::Dir(directory.clone())).unwrap();
+    assert!(index.saved_options().hidden);
+    assert_eq!(fs::read(directory.join("VERSION")).unwrap(), version);
+    let document = index.extract_file("render.py").unwrap();
+    assert_eq!(document.doc_type, knowwise_core::DocType::Text);
+    assert!(document
+        .blocks
+        .iter()
+        .any(|b| b.text.contains("<html><head>")));
+    let found = index
+        .find_symbol("render_page", None, Some("python"), &[])
+        .unwrap();
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!(found.hits[0].path, "render.py");
+    assert_eq!(
+        index
+            .find_symbol("hidden_page", None, None, &[])
+            .unwrap()
+            .hits
+            .len(),
+        1
+    );
+    let route = index.explain_route("render.py").unwrap();
+    assert_eq!(route.class, "code");
+    drop(index);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn routing_fingerprint_drift_refuses_reads_until_saved_options_rebuild() {
+    let root = temp_dir("html-routing-drift");
+    fs::write(root.join("render.py"), HTML_SOURCE).unwrap();
+    let index = build(
+        &root,
+        UpdateOptions {
+            hidden: true,
+            ..UpdateOptions::default()
+        },
+    );
+    let directory = index.index_dir().to_path_buf();
+    let options = fs::read(directory.join("options.json")).unwrap();
+    drop(index);
+    let prior = fs::read_to_string(directory.join("VERSION")).unwrap();
+    let drift = prior
+        .lines()
+        .map(|line| {
+            if line.starts_with("schema ") {
+                format!("schema {}", "0".repeat(64))
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(directory.join("VERSION"), &drift).unwrap();
+    let index = Index::open(IndexLocation::Dir(directory.clone())).unwrap();
+    assert!(matches!(
+        index.find_symbol("render_page", None, None, &[]),
+        Err(Error::IncompatibleIndex { .. })
+    ));
+    assert!(matches!(
+        index.cat(&CatRef::Path("render.py".into()), 0),
+        Err(Error::IncompatibleIndex { .. })
+    ));
+    let mut opts = index.saved_options();
+    opts.no_auto_rebuild = true;
+    assert!(matches!(
+        index.update(&opts),
+        Err(Error::IncompatibleIndex { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(directory.join("VERSION")).unwrap(),
+        drift
+    );
+    assert_eq!(fs::read(directory.join("options.json")).unwrap(), options);
+    opts.no_auto_rebuild = false;
+    assert!(index.update(&opts).unwrap().rebuilt);
+    assert_eq!(fs::read(directory.join("options.json")).unwrap(), options);
+    assert_eq!(
+        index
+            .find_symbol("render_page", None, None, &[])
+            .unwrap()
+            .hits
+            .len(),
+        1
+    );
+    drop(index);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn cat_round_trips_hits_and_paths() {
     let root = temp_dir("cat");

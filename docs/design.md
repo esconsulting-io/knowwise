@@ -34,6 +34,8 @@ Hits are ordered by score descending, then path, then chunk ordinal. At most 10,
 
 Prose blocks in the same container are packed greedily into chunks of up to 512 tokens. Code-class files are chunked on symbol boundaries when the line scanner finds definitions, and on blank lines, indentation, and braces otherwise. See [code-search.md](code-search.md). A block larger than 512 tokens is split on lines, then words. A container is a page, a slide, a part, or a heading, so a chunk does not cross a page or a heading. Each chunk stores a line map: for every block in it, the chunk lines it occupies and its source locator. After retrieval the locator is narrowed to a window of about five lines through that map, so skipped blank lines and empty paragraphs do not shift it. A DOCX or PPTX paragraph is not split by the narrowing. Snippets default to 240 characters centered on the densest run of matches, and do not start or end inside a word. A snippet word matches when the en-v1 analyzer turns it into a query term (equality, not prefix), the same rule search uses. `--snippet-lines` and `--full-chunk` are alternatives. Highlights are `[start, end)` Unicode scalar offsets into the snippet. The ellipsis is U+2026.
 
+Recognized source-language paths are exempt from the HTML substring sniff, so HTML literals remain source text. Explicit HTML extensions and unknown-extension HTML retain visible-text extraction; binary and document-container signatures still take priority.
+
 `doc_id` is the BLAKE3 of the relative path. `hit_id` is `h_<16 hex>:<chunk ordinal>`. A prefix that matches more than one file is refused. `content_hash` is the BLAKE3 of the file bytes.
 
 ## Incremental updates

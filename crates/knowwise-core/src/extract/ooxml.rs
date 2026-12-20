@@ -617,13 +617,6 @@ fn parse_slide_shapes(xml: &[u8]) -> (Vec<ShapeAcc>, bool) {
                         shape.in_text = false;
                     }
                 }
-                if name == "br" {
-                    if let Some(shape) = stack.last_mut() {
-                        if shape.in_para {
-                            shape.current.push(' ');
-                        }
-                    }
-                }
             }
             Event::Text(e) => {
                 if let Some(shape) = stack.last_mut() {
@@ -712,6 +705,7 @@ fn on_shape_start(name: &str, attrs: &[(String, String)], stack: &mut Vec<ShapeA
             shape.current.clear();
         }
         "t" => shape.in_text = true,
+        "br" if shape.in_para => shape.current.push(' '),
         _ => {}
     }
 }
@@ -1075,6 +1069,58 @@ mod tests {
         let extraction = extract_pptx(&path, &ExtractOptions::default());
         let _ = std::fs::remove_file(&path);
         assert_eq!(extraction.document.blocks[0].text, "R&D budget");
+    }
+
+    #[test]
+    fn pptx_line_breaks_keep_separating_runs_with_or_without_properties() {
+        let pres = r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId r:id="rId1"/></p:sldIdLst></p:presentation>"#;
+        let rels = r#"<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/></Relationships>"#;
+        for (line_break, expected) in [
+            ("<a:br/>", "Annual revenue Ω"),
+            ("<a:br></a:br>", "Annual revenue Ω"),
+            (
+                r#"<a:br><a:rPr lang="en-US" sz="1800"/></a:br>"#,
+                "Annual revenue Ω",
+            ),
+            ("", "Annualrevenue Ω"),
+            (
+                r#"<a:r><a:t xml:space="preserve"> </a:t></a:r>"#,
+                "Annual revenue Ω",
+            ),
+            ("<a:br/><a:br/>", "Annual  revenue Ω"),
+            (
+                r#"<a:br><a:rPr lang="en-US"/></a:br><a:br><a:rPr lang="en-US"/></a:br>"#,
+                "Annual  revenue Ω",
+            ),
+        ] {
+            let slide = format!(
+                r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Annual</a:t></a:r>{line_break}<a:r><a:t>revenue Ω</a:t></a:r></a:p><a:p><a:r><a:t>Closing summary</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            );
+            let path = package(&[
+                ("ppt/presentation.xml", pres),
+                ("ppt/_rels/presentation.xml.rels", rels),
+                ("ppt/slides/slide1.xml", &slide),
+            ]);
+            let extraction = extract_pptx(&path, &ExtractOptions::default());
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(extraction.reason, ReasonCode::Ok);
+            let blocks = extraction.document.blocks;
+            assert_eq!(blocks.len(), 2, "{line_break}");
+            assert_eq!(blocks[0].text, expected, "{line_break}");
+            assert_eq!(blocks[1].text, "Closing summary");
+            for (index, block) in blocks.iter().enumerate() {
+                assert_eq!(
+                    block.locator,
+                    Locator::Pptx {
+                        slide: 1,
+                        shape: Some(1),
+                        paragraph_start: index as u32 + 1,
+                        paragraph_end: index as u32 + 1,
+                        notes: false,
+                    }
+                );
+            }
+        }
     }
 
     #[test]

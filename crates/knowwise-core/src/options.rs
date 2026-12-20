@@ -58,6 +58,7 @@ pub enum LockFailure {
 #[derive(Clone)]
 pub struct UpdateOptions {
     pub rebuild: bool,
+    /// Plan an update without committing persistent index data to an existing index.
     pub dry_run: bool,
     pub max_file_size: u64,
     pub types: Option<Vec<DocType>>,

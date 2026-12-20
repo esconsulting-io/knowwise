@@ -35,6 +35,7 @@ pub fn extract_text_file(path: &Path, kind: DocType) -> Extraction {
             .unwrap_or_default();
     }
     let mut heading: Vec<String> = Vec::new();
+    let mut heading_levels: Vec<u8> = Vec::new();
     let mut line_no = 1u32;
     for line in split_lines(&decoded) {
         let trimmed_end = line.trim_end_matches(['\r', '\n']);
@@ -46,7 +47,11 @@ pub fn extract_text_file(path: &Path, kind: DocType) -> Extraction {
                 continue;
             }
             if let Some((level, title)) = outline.get(&line_no).cloned() {
-                heading.truncate(level.saturating_sub(1) as usize);
+                while heading_levels.last().is_some_and(|old| *old >= level) {
+                    heading_levels.pop();
+                    heading.pop();
+                }
+                heading_levels.push(level);
                 heading.push(title.clone());
                 let heading_path = heading.clone();
                 doc.blocks.push(Block {

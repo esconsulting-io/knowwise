@@ -613,3 +613,160 @@ fn find_applies_symbol_kind_before_limiting_results() {
     drop(index);
     fs::remove_dir_all(root).unwrap();
 }
+
+fn oversized_index_hashes(dir: &Path) -> std::collections::BTreeMap<PathBuf, blake3::Hash> {
+    fn visit(
+        root: &Path,
+        dir: &Path,
+        files: &mut std::collections::BTreeMap<PathBuf, blake3::Hash>,
+    ) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(root, &path, files);
+            } else {
+                files.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    blake3::hash(&fs::read(path).unwrap()),
+                );
+            }
+        }
+    }
+    let mut files = std::collections::BTreeMap::new();
+    visit(dir, dir, &mut files);
+    files
+}
+
+fn check_newly_oversized_file_loses_old_chunks(store_text: bool) {
+    const ORIGINAL: &str =
+        "def walrus_ledger(value):\n    result = value + 7\n    return result * 3\n";
+    const REPLACEMENT: &str =
+        "def orchard_ledger(value):\n    result = value + 9\n    return result * 5\n";
+    let root = temp_dir("oversized-update");
+    fs::write(root.join("changed.py"), ORIGINAL).unwrap();
+    fs::write(root.join("alias.py"), ORIGINAL).unwrap();
+    fs::write(root.join("unrelated.txt"), "Unrelated otter notes.\n").unwrap();
+    let opts = UpdateOptions {
+        max_file_size: 256,
+        store_text,
+        ..UpdateOptions::default()
+    };
+    let index = build(&root, opts.clone());
+    let initial = search_disabled(&index, "walrus");
+    assert_eq!(initial.hits.len(), 2);
+    let stale_hit = initial
+        .hits
+        .iter()
+        .find(|hit| hit.path == "changed.py")
+        .unwrap()
+        .hit_id
+        .clone();
+    let oversized = "Ordinary replacement orchard text.\n".repeat(20);
+    write_later(&root.join("changed.py"), &oversized);
+    fs::write(root.join("new.py"), &oversized).unwrap();
+    let before = oversized_index_hashes(index.index_dir());
+    let preview = index
+        .update(&UpdateOptions {
+            dry_run: true,
+            ..opts.clone()
+        })
+        .unwrap();
+    assert!(preview.dry_run);
+    assert!(!preview.rebuilt);
+    assert_eq!(preview.files_skipped, 2);
+    assert_eq!(preview.files_indexed, 0);
+    assert_eq!(preview.files_failed, 0);
+    assert_eq!(preview.files_unchanged, 2);
+    assert_eq!(oversized_index_hashes(index.index_dir()), before);
+    assert_eq!(search_disabled(&index, "walrus").hits.len(), 2);
+
+    for _ in 0..2 {
+        let report = index.update(&opts).unwrap();
+        assert!(!report.dry_run);
+        assert!(!report.rebuilt, "the size limit did not change");
+        assert_eq!(report.files_seen, 4);
+        assert_eq!(report.files_skipped, 2);
+        assert_eq!(report.files_unchanged, 2);
+        assert_eq!(report.files_indexed, 0);
+        assert_eq!(report.files_failed, 0);
+        assert!(
+            !index.freshness().unwrap().stale,
+            "overlimit paths have no live manifest entry"
+        );
+        assert_eq!(report.outcomes.len(), 2);
+        assert!(report
+            .outcomes
+            .iter()
+            .all(|o| o.reason == ReasonCode::TooLarge));
+        let hits = search_disabled(&index, "walrus");
+        assert_eq!(hits.hits.len(), 1);
+        assert_eq!(hits.hits[0].path, "alias.py");
+        let found = index.find_symbol("walrus_ledger", None, None, &[]).unwrap();
+        assert_eq!(found.hits.len(), 1);
+        assert_eq!(found.hits[0].path, "alias.py");
+        assert!(index.cat(&CatRef::Path("changed.py".into()), 0).is_err());
+        assert!(index.cat(&CatRef::HitId(stale_hit.clone()), 0).is_err());
+        assert_eq!(
+            fs::read_to_string(root.join("changed.py")).unwrap(),
+            oversized
+        );
+        assert!(index.cat(&CatRef::Path("new.py".into()), 0).is_err());
+        let alias = index.cat(&CatRef::Path("alias.py".into()), 0);
+        if store_text {
+            assert!(alias.unwrap().markdown.contains("walrus_ledger"));
+        } else {
+            assert!(alias.is_err());
+        }
+        assert_eq!(
+            search_disabled(&index, "otter").hits[0].path,
+            "unrelated.txt"
+        );
+        assert!(search_disabled(&index, "orchard").hits.is_empty());
+    }
+    write_later(&root.join("changed.py"), REPLACEMENT);
+    let restored = index.update(&opts).unwrap();
+    assert!(!restored.rebuilt);
+    assert_eq!(restored.files_indexed, 1);
+    assert_eq!(restored.files_skipped, 1);
+    assert_eq!(restored.files_unchanged, 2);
+    let restored = index
+        .find_symbol("orchard_ledger", None, None, &[])
+        .unwrap();
+    assert_eq!(restored.hits.len(), 1);
+    assert_eq!(restored.hits[0].path, "changed.py");
+    assert_eq!(search_disabled(&index, "walrus").hits[0].path, "alias.py");
+    assert_eq!(
+        search_disabled(&index, "orchard").hits[0].path,
+        "changed.py"
+    );
+    if store_text {
+        assert!(index
+            .cat(&CatRef::Path("changed.py".into()), 0)
+            .unwrap()
+            .markdown
+            .contains("orchard_ledger"));
+        // The shared blob remains available even when the alias source is absent.
+        fs::remove_file(root.join("alias.py")).unwrap();
+        assert!(index
+            .cat(&CatRef::Path("alias.py".into()), 0)
+            .unwrap()
+            .markdown
+            .contains("walrus_ledger"));
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("changed.py")).unwrap(),
+        REPLACEMENT
+    );
+    drop(index);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn newly_oversized_file_loses_old_chunks_but_keeps_shared_blob() {
+    check_newly_oversized_file_loses_old_chunks(true);
+}
+
+#[test]
+fn newly_oversized_file_loses_old_chunks_without_stored_text() {
+    check_newly_oversized_file_loses_old_chunks(false);
+}

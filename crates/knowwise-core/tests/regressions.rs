@@ -613,3 +613,117 @@ fn find_applies_symbol_kind_before_limiting_results() {
     drop(index);
     fs::remove_dir_all(root).unwrap();
 }
+
+fn check_late_match_window(name: &str, tail: &str, query: &str, highlighted: &str) {
+    let root = temp_dir("late-match-window");
+    let mut source = if name.ends_with(".py") {
+        "def transform():\n".to_string()
+    } else {
+        "Overview\n".to_string()
+    };
+    for index in 0..20 {
+        source.push_str(&format!("    filler_value_{index} = 0\n"));
+    }
+    source.push_str(tail);
+    fs::write(root.join(name), source).unwrap();
+    let index = build(&root, UpdateOptions::default());
+    let mut request = SearchRequest::new(query);
+    request.refresh = RefreshMode::Disabled;
+    request.context_lines = Some(3);
+    request.snippet = knowwise_core::SnippetMode::Chars(100);
+    let response = index.search(&request).unwrap();
+    assert_eq!(response.hits.len(), 1);
+    let hit = &response.hits[0];
+    assert!(
+        hit.text_lines.start <= 22 && hit.text_lines.end >= 22,
+        "{:?}",
+        hit.text_lines
+    );
+    let (start, end) = match &hit.locator {
+        Locator::Code {
+            line_start,
+            line_end,
+            ..
+        }
+        | Locator::Text {
+            line_start,
+            line_end,
+        } => (*line_start, *line_end),
+        other => panic!("unexpected locator {other:?}"),
+    };
+    assert!(start <= 22 && end >= 22, "{:?}", hit.locator);
+    assert!(hit.snippet.contains(highlighted), "{}", hit.snippet);
+    let characters: Vec<char> = hit.snippet.chars().collect();
+    let matches: Vec<String> = hit
+        .highlights
+        .iter()
+        .map(|(start, end)| characters[*start..*end].iter().collect())
+        .collect();
+    assert!(
+        matches.iter().any(|text| text == highlighted),
+        "{matches:?}"
+    );
+    assert!(hit.highlights.windows(2).all(|pair| pair[0].1 < pair[1].0));
+    drop(index);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn code_camel_case_parts_center_snippets_and_citations() {
+    check_late_match_window(
+        "widget.py",
+        "    return AddTranslateOp()\n",
+        "translate",
+        "AddTranslateOp",
+    );
+}
+
+#[test]
+fn code_underscore_parts_center_snippets_and_citations() {
+    check_late_match_window(
+        "widget.py",
+        "    return add_translate_op()\n",
+        "translate",
+        "add_translate_op",
+    );
+}
+
+#[test]
+fn code_identifier_highlights_use_unicode_scalar_offsets() {
+    check_late_match_window(
+        "widget.py",
+        "    return \"😀\", CaféTranslateOp()\n",
+        "translate",
+        "CaféTranslateOp",
+    );
+}
+
+#[test]
+fn overlapping_whole_identifier_and_part_matches_are_merged() {
+    check_late_match_window(
+        "widget.py",
+        "    return CaféTranslateOp()\n",
+        "CaféTranslateOp",
+        "CaféTranslateOp",
+    );
+}
+
+#[test]
+fn prose_windows_keep_english_stemming() {
+    check_late_match_window(
+        "notes.txt",
+        "The studies are complete.\n",
+        "study",
+        "studies",
+    );
+}
+
+#[test]
+fn code_comment_windows_keep_english_body_matches() {
+    check_late_match_window(
+        "widget.py",
+        "    # The studies are complete.\n",
+        "study",
+        "studies",
+    );
+}

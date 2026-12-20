@@ -1511,7 +1511,7 @@ fn prepare_file(
             content_hash: Some(hash),
         });
     }
-    if opts.store_text {
+    if opts.store_text && !opts.dry_run {
         let _ = store::save_document(index_dir, &hash, &extraction.document);
     }
     Ok(finish_prepared(

@@ -613,3 +613,123 @@ fn find_applies_symbol_kind_before_limiting_results() {
     drop(index);
     fs::remove_dir_all(root).unwrap();
 }
+
+fn index_file_hashes(dir: &Path) -> std::collections::BTreeMap<PathBuf, blake3::Hash> {
+    fn visit(
+        root: &Path,
+        dir: &Path,
+        files: &mut std::collections::BTreeMap<PathBuf, blake3::Hash>,
+    ) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(root, &path, files);
+            } else {
+                files.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    blake3::hash(&fs::read(path).unwrap()),
+                );
+            }
+        }
+    }
+    let mut files = std::collections::BTreeMap::new();
+    visit(dir, dir, &mut files);
+    files
+}
+
+fn check_dry_run_preserves_index(store_text: bool) {
+    let root = temp_dir("dry-run-storage");
+    fs::write(root.join("existing.txt"), "The original walrus notes.\n").unwrap();
+    let opts = UpdateOptions {
+        store_text,
+        ..UpdateOptions::default()
+    };
+    let index = build(&root, opts.clone());
+    write_later(
+        &root.join("existing.txt"),
+        "The replacement narwhal notes.\n",
+    );
+    fs::write(root.join("added.txt"), "The orchard harvest is ready.\n").unwrap();
+    let before = index_file_hashes(index.index_dir());
+    let source_before = [
+        fs::read(root.join("existing.txt")).unwrap(),
+        fs::read(root.join("added.txt")).unwrap(),
+    ];
+    let report = index
+        .update(&UpdateOptions {
+            dry_run: true,
+            ..opts.clone()
+        })
+        .unwrap();
+    assert!(report.dry_run);
+    assert!(!report.rebuilt);
+    assert_eq!(report.files_seen, 2);
+    assert_eq!(report.files_indexed, 2);
+    assert_eq!(report.files_unchanged, 0);
+    assert_eq!(report.files_failed, 0);
+    assert_eq!(
+        index_file_hashes(index.index_dir()),
+        before,
+        "dry-run must not add blobs or change existing index files"
+    );
+    assert_eq!(
+        fs::read(root.join("existing.txt")).unwrap(),
+        source_before[0]
+    );
+    assert_eq!(fs::read(root.join("added.txt")).unwrap(), source_before[1]);
+    assert_eq!(search_disabled(&index, "walrus").hits.len(), 1);
+    assert!(search_disabled(&index, "orchard").hits.is_empty());
+
+    let committed = index.update(&opts).unwrap();
+    assert!(!committed.dry_run);
+    assert_eq!(committed.files_indexed, 2);
+    assert!(search_disabled(&index, "walrus").hits.is_empty());
+    for (query, path) in [("narwhal", "existing.txt"), ("orchard", "added.txt")] {
+        let response = search_disabled(&index, query);
+        assert_eq!(response.hits.len(), 1);
+        assert_eq!(response.hits[0].path, path);
+        let result = index.cat(&CatRef::HitId(response.hits[0].hit_id.clone()), 0);
+        if store_text {
+            assert!(result.unwrap().markdown.contains(query));
+        } else {
+            assert!(result.is_err(), "cat requires stored text");
+        }
+    }
+
+    // Identical bytes can use the already-stored extraction when store_text is enabled.
+    fs::copy(root.join("added.txt"), root.join("alias.txt")).unwrap();
+    let before_cached = index_file_hashes(index.index_dir());
+    let cached = index
+        .update(&UpdateOptions {
+            dry_run: true,
+            ..opts
+        })
+        .unwrap();
+    assert!(cached.dry_run);
+    assert_eq!(cached.files_seen, 3);
+    assert_eq!(cached.files_indexed, 1);
+    assert_eq!(cached.files_unchanged, 2);
+    assert_eq!(index_file_hashes(index.index_dir()), before_cached);
+    if store_text {
+        fs::remove_file(root.join("added.txt")).unwrap();
+        let stored = index.cat(&CatRef::Path("added.txt".into()), 0).unwrap();
+        assert!(stored.markdown.contains("orchard"));
+    } else {
+        assert!(
+            !index.index_dir().join("text").exists()
+                || index_file_hashes(&index.index_dir().join("text")).is_empty()
+        );
+    }
+    drop(index);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn dry_run_preserves_existing_index_and_stored_text() {
+    check_dry_run_preserves_index(true);
+}
+
+#[test]
+fn dry_run_preserves_existing_index_without_stored_text() {
+    check_dry_run_preserves_index(false);
+}

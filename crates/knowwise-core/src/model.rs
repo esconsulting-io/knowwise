@@ -24,7 +24,7 @@ pub const CODE_TOKENIZER_ID: &str = "code-v1";
 /// Path tokenizer. Splits separators and camelCase and keeps the file stem.
 pub const PATH_TOKENIZER_ID: &str = "path_v2";
 /// Bumped when the prose allowlist or the binary sniff changes.
-pub const ROUTING_VERSION: u32 = 1;
+pub const ROUTING_VERSION: u32 = 2;
 /// Bumped when the symbol scanner's keyword tables change.
 pub const SCANNER_VERSION: u32 = 1;
 pub const FIND_SCHEMA: &str = "knowwise.find/v1";

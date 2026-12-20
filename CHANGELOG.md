@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve recognized source files containing HTML literals as source instead of extracting them as HTML. Existing indexes rebuild under the routing fingerprint policy; reads refuse the previous routing until that rebuild runs with the saved options.
+
 ## [0.4.0]
 
 KnowWise 0.4.0. The index format is 4. An index from 0.3.0 or earlier is not rebuilt automatically. See [docs/migration-0.4.md](docs/migration-0.4.md).

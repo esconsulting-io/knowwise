@@ -106,7 +106,11 @@ fn detect_text_like(path: &Path, prefix: &[u8]) -> Detected {
         {
             return Detected::Unsupported { detail: "binary" };
         }
-        if is_html_ext(&ext) || (looks_like_html(prefix) && !is_structured_text_ext(&ext)) {
+        if is_html_ext(&ext)
+            || (looks_like_html(prefix)
+                && !is_structured_text_ext(&ext)
+                && crate::route::language_hint(path).is_none())
+        {
             return Detected::Html;
         }
         return Detected::Text(text_kind(&ext));
@@ -447,6 +451,75 @@ pub fn read_limited(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognized_source_paths_keep_html_literals_as_source() {
+        let source =
+            b"const page = \"<html><head><title>Page</title></head><body>Hello</body></html>\";";
+        for path in [
+            "render.py",
+            "render.PYI",
+            "render.rs",
+            "render.go",
+            "render.js",
+            "render.jsx",
+            "render.mjs",
+            "render.cjs",
+            "render.ts",
+            "render.tsx",
+            "render.java",
+            "render.cs",
+            "render.c",
+            "render.h",
+            "render.cpp",
+            "render.rb",
+            "render.php",
+            "render.swift",
+            "render.kt",
+            "render.scala",
+            "render.lua",
+            "render.sh",
+            "render.bash",
+            "Makefile",
+            "Dockerfile",
+            "Gemfile",
+            "Rakefile",
+        ] {
+            assert_eq!(
+                detect_bytes(path, source),
+                Detected::Text(DocType::Text),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_hint_does_not_override_html_or_binary_detection() {
+        let html = b"<!doctype html><html><body>Visible content</body></html>";
+        for path in [
+            "page.html",
+            "page.HTM",
+            "page.xhtml",
+            "page.unknown",
+            "page",
+        ] {
+            assert_eq!(detect_bytes(path, html), Detected::Html, "{path}");
+        }
+        assert_eq!(
+            detect_bytes("guide.md", html),
+            Detected::Text(DocType::Markdown)
+        );
+        for bytes in [
+            b"\x7fELF binary".as_slice(),
+            b"\x89PNG\r\n\x1a\n image",
+            b"data\0binary",
+        ] {
+            assert!(matches!(
+                detect_bytes("render.py", bytes),
+                Detected::Unsupported { detail: "binary" }
+            ));
+        }
+    }
 
     #[test]
     fn extensions_are_case_insensitive() {

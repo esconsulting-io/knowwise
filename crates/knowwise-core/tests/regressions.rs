@@ -613,3 +613,105 @@ fn find_applies_symbol_kind_before_limiting_results() {
     drop(index);
     fs::remove_dir_all(root).unwrap();
 }
+
+fn check_html_text_join(fragment: &str, expected: &str, query: &str, should_match: bool) {
+    let root = temp_dir("html-inline-text");
+    let path = root.join("document.html");
+    fs::write(
+        &path,
+        format!("<!doctype html><html><body>{fragment}</body></html>"),
+    )
+    .unwrap();
+    let document =
+        knowwise_core::extract(&path, &knowwise_core::ExtractOptions::default()).unwrap();
+    let index = build(&root, UpdateOptions::default());
+    let response = search_disabled(&index, query);
+    assert_eq!(
+        !response.hits.is_empty(),
+        should_match,
+        "query {query:?}, fragment {fragment:?}"
+    );
+    let text = document
+        .blocks
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(text, expected, "fragment {fragment:?}");
+    drop(index);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn html_formatting_preserves_contiguous_words_and_search() {
+    for fragment in [
+        "<p>Inter<strong>oper</strong>ability</p>",
+        "<p>Inter<strong><em>oper</em></strong>ability</p>",
+        "<p><a href='#'>Inter</a><code>oper</code>ability</p>",
+    ] {
+        check_html_text_join(fragment, "Interoperability", "interoperability", true);
+    }
+}
+
+#[test]
+fn html_comments_and_unicode_entities_preserve_inline_joins() {
+    check_html_text_join(
+        "<p>micro<!-- annotation -->&#115;er<em>vice</em></p>",
+        "microservice",
+        "microservice",
+        true,
+    );
+    check_html_text_join(
+        "<p>ca<span>f&#xE9;</span> &#x1F600;</p>",
+        "café 😀",
+        "café",
+        true,
+    );
+}
+
+#[test]
+fn html_inline_joins_keep_authored_spaces_and_punctuation() {
+    check_html_text_join(
+        "<p>Hello <em>world</em>!</p>",
+        "Hello world!",
+        "helloworld",
+        false,
+    );
+}
+
+#[test]
+fn html_inline_joins_keep_newline_word_boundaries() {
+    check_html_text_join(
+        "<p>inter<span>\noper</span>ability</p>",
+        "inter\noperability",
+        "interoperability",
+        false,
+    );
+}
+
+#[test]
+fn html_block_boundaries_keep_distinct_words_separate() {
+    check_html_text_join(
+        "<dl><dt>Alpha</dt><dd>Beta</dd></dl><pre>Gamma</pre><hr>Delta",
+        "Alpha Beta Gamma Delta",
+        "alphabetagammadelta",
+        false,
+    );
+    check_html_text_join(
+        "<p>Alpha</p><div>Beta</div><section>Gamma</section>",
+        "Alpha\nBeta\nGamma",
+        "alphabetagamma",
+        false,
+    );
+}
+
+#[test]
+fn html_unknown_and_control_boundaries_keep_their_separators() {
+    check_html_text_join(
+        "Start<custom-widget><span>Middle</span></custom-widget>End",
+        "Start Middle End",
+        "startmiddleend",
+        false,
+    );
+    check_html_text_join("Start<button>Press</button><select><option>Choose</option></select><textarea>Comment</textarea>End", "Start Press Choose Comment End", "startpresschoosecommentend", false);
+}

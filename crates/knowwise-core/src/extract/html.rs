@@ -91,6 +91,9 @@ pub fn extract_html_bytes(bytes: &[u8]) -> Extraction {
                 if should_skip(&name, &tag.attributes) {
                     continue;
                 }
+                if !is_inline_text_element(&name) {
+                    acc.separate_next = true;
+                }
                 match name.as_str() {
                     "title" => {
                         flush(
@@ -196,6 +199,9 @@ pub fn extract_html_bytes(bytes: &[u8]) -> Extraction {
                         skip.truncate(pos);
                     }
                     continue;
+                }
+                if !is_inline_text_element(&name) {
+                    acc.separate_next = true;
                 }
                 match name.as_str() {
                     "title" => {
@@ -332,6 +338,8 @@ struct LineAcc {
     text: String,
     byte_start: Option<u64>,
     byte_end: Option<u64>,
+    // Unknown/control elements retain their existing separating behavior.
+    separate_next: bool,
 }
 
 impl LineAcc {
@@ -363,14 +371,8 @@ impl LineAcc {
             if self.line == 0 {
                 self.line = line;
             }
-            if !self.text.is_empty()
-                && !self.text.ends_with('\n')
-                && !self.text.ends_with(' ')
-                && !piece.starts_with(char::is_whitespace)
-            {
-                // adjacent text tokens
-            }
-            if !self.text.is_empty()
+            if self.separate_next
+                && !self.text.is_empty()
                 && !self.text.ends_with([' ', '\n'])
                 && !piece.starts_with(|c: char| c.is_whitespace())
             {
@@ -384,6 +386,7 @@ impl LineAcc {
                 self.byte_end = Some(end as u64);
             }
         }
+        self.separate_next = false;
     }
 }
 
@@ -405,6 +408,7 @@ fn flush(
     let byte_start = acc.byte_start.take();
     let byte_end = acc.byte_end.take();
     acc.line = 0;
+    acc.separate_next = false;
     if raw.trim().is_empty() {
         return;
     }
@@ -458,6 +462,7 @@ fn flush_heading(
     let byte_start = acc.byte_start.take();
     let byte_end = acc.byte_end.take();
     acc.line = 0;
+    acc.separate_next = false;
     let text = normalize_text(&collapse_ws(&raw));
     if text.is_empty() {
         return;
@@ -521,6 +526,39 @@ fn should_skip(
         }
     }
     false
+}
+
+// These elements format inline text without creating a text boundary. Keep the
+// existing separator fallback for other elements instead of inferring layout.
+fn is_inline_text_element(name: &str) -> bool {
+    matches!(
+        name,
+        "a" | "abbr"
+            | "b"
+            | "bdi"
+            | "bdo"
+            | "cite"
+            | "code"
+            | "data"
+            | "del"
+            | "dfn"
+            | "em"
+            | "i"
+            | "ins"
+            | "kbd"
+            | "mark"
+            | "s"
+            | "samp"
+            | "small"
+            | "span"
+            | "strong"
+            | "sub"
+            | "sup"
+            | "time"
+            | "u"
+            | "var"
+            | "wbr"
+    )
 }
 
 fn is_void_element(name: &str) -> bool {

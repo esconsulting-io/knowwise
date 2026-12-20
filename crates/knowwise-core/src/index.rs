@@ -996,7 +996,8 @@ impl Index {
             } else {
                 chunk_text.split('\n').collect()
             };
-            let term_hits = line_term_hits(&lines, &terms);
+            let include_code = row.meta.doc_class == "code";
+            let term_hits = line_term_hits(&lines, &terms, include_code);
             let window_lines = request.context_lines.unwrap_or(5).max(1) as usize;
             let (ws, we) = crate::chunk::best_line_window(&lines, &term_hits, window_lines);
             let window_start = text_line_start.saturating_add(ws as u32 - 1);
@@ -1007,7 +1008,7 @@ impl Index {
                 serde_json::from_str(&text_of(&doc, self.fields.line_map)).unwrap_or_default();
             let locator = narrow_locator(&locator, &line_map, ws as u32, we as u32);
             let (snippet, highlights) =
-                snippet_and_highlights(&chunk_text, &terms, request.snippet);
+                snippet_and_highlights(&chunk_text, &terms, request.snippet, include_code);
             let others = counts.get(row.path).copied().unwrap_or(1).saturating_sub(1);
             let symbol_path = text_of(&doc, self.fields.symbol_path);
             let kind = text_of(&doc, self.fields.kind);

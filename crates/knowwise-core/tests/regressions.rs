@@ -613,3 +613,245 @@ fn find_applies_symbol_kind_before_limiting_results() {
     drop(index);
     fs::remove_dir_all(root).unwrap();
 }
+
+fn assert_named_definition(index: &Index, path: &str, name: &str, kind: &str, start: u32) {
+    let found = index
+        .find_symbol(name, Some(kind), Some("python"), &[])
+        .unwrap();
+    assert_eq!(found.hits.len(), 1, "{name}: {:?}", found.hits);
+    assert_eq!(found.hits[0].symbol, name);
+    assert_eq!(found.hits[0].line_start, start);
+    let search = search_disabled(index, name);
+    let hit = search
+        .hits
+        .iter()
+        .find(|hit| hit.path == path && hit.symbol.as_deref() == Some(name))
+        .unwrap();
+    let by_hit = index.cat(&CatRef::HitId(hit.hit_id.clone()), 0).unwrap();
+    let by_name = index
+        .cat(
+            &CatRef::Symbol {
+                path: path.into(),
+                symbol: name.into(),
+            },
+            0,
+        )
+        .unwrap();
+    assert_eq!(by_hit.locator, by_name.locator);
+    assert!(
+        matches!(by_name.locator, Locator::Code { symbol_path, line_start, .. } if symbol_path == name && line_start == start)
+    );
+}
+
+#[test]
+fn tiny_functions_keep_their_own_find_and_cat_identities() {
+    let root = temp_dir("tiny-functions");
+    fs::write(
+        root.join("app.py"),
+        "def first():\n    return 1\n\ndef second():\n    return 2\n",
+    )
+    .unwrap();
+    fs::write(root.join("notes.txt"), "Adjacent prose stays searchable.\n").unwrap();
+    let index = build(&root, UpdateOptions::default());
+    let outline = index.outline("app.py").unwrap();
+    assert_eq!(
+        outline
+            .symbols
+            .iter()
+            .map(|symbol| symbol.symbol.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    assert_named_definition(&index, "app.py", "second", "function", 4);
+    assert_named_definition(&index, "app.py", "first", "function", 1);
+    let cat = index
+        .cat(
+            &CatRef::Symbol {
+                path: "app.py".into(),
+                symbol: "second".into(),
+            },
+            0,
+        )
+        .unwrap();
+    assert!(cat.markdown.contains("def second"));
+    assert!(!cat.markdown.contains("def first"));
+    assert_eq!(
+        search_disabled(&index, "searchable").hits[0].path,
+        "notes.txt"
+    );
+    drop(index);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tiny_methods_keep_identity_and_existing_kind_language_filters() {
+    let root = temp_dir("tiny-methods");
+    fs::write(root.join("app.py"), "class Example:\n    def first(self):\n        return 1\n    def second(self):\n        return 2\n").unwrap();
+    let index = build(&root, UpdateOptions::default());
+    assert_named_definition(&index, "app.py", "Example.second", "method", 4);
+    assert_named_definition(&index, "app.py", "Example.first", "method", 2);
+    assert_eq!(
+        index
+            .find_symbol("Example", Some("class"), Some("python"), &[])
+            .unwrap()
+            .hits
+            .len(),
+        1
+    );
+    assert!(index
+        .find_symbol("second", Some("function"), Some("python"), &[])
+        .unwrap()
+        .hits
+        .is_empty());
+    assert!(index
+        .find_symbol("second", Some("method"), Some("rust"), &[])
+        .unwrap()
+        .hits
+        .is_empty());
+    drop(index);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn repeated_definition_names_keep_separate_source_spans() {
+    let root = temp_dir("repeated-definitions");
+    fs::write(
+        root.join("app.py"),
+        "def repeat():\n    return 1\n\ndef repeat():\n    return 2\n",
+    )
+    .unwrap();
+    let index = build(&root, UpdateOptions::default());
+    let found = index
+        .find_symbol("repeat", Some("function"), Some("python"), &[])
+        .unwrap();
+    let mut starts: Vec<_> = found.hits.iter().map(|hit| hit.line_start).collect();
+    starts.sort_unstable();
+    assert_eq!(starts, [1, 4]);
+    let mut cat_starts = Vec::new();
+    for hit in search_disabled(&index, "repeat").hits {
+        let cat = index.cat(&CatRef::HitId(hit.hit_id), 0).unwrap();
+        if let Locator::Code { line_start, .. } = cat.locator {
+            cat_starts.push(line_start);
+        }
+    }
+    cat_starts.sort_unstable();
+    assert_eq!(cat_starts, [1, 4]);
+    drop(index);
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn custom_symbol_index(root: &Path) -> Index {
+    fs::write(
+        root.join("app.py"),
+        "def first():\n    return 1\n\ndef second():\n    return 2\n",
+    )
+    .unwrap();
+    fs::write(root.join(".hidden.txt"), "hidden marker text\n").unwrap();
+    let index = Index::create(
+        root,
+        IndexOptions {
+            index_dir: Some(root.join("custom-index")),
+            ..IndexOptions::default()
+        },
+    )
+    .unwrap();
+    index
+        .update(&UpdateOptions {
+            max_file_size: 2048,
+            types: Some(vec![knowwise_core::DocType::Text]),
+            include_comments: true,
+            hidden: true,
+            ..UpdateOptions::default()
+        })
+        .unwrap();
+    index
+}
+
+#[test]
+fn reopening_a_healthy_custom_index_keeps_its_fingerprint_and_scope() {
+    let root = temp_dir("custom-symbol-options");
+    let index = custom_symbol_index(&root);
+    let directory = index.index_dir().to_path_buf();
+    let version = fs::read(directory.join("VERSION")).unwrap();
+    drop(index);
+    let reopened = Index::open(IndexLocation::Dir(directory.clone())).unwrap();
+    assert_eq!(reopened.root(), root);
+    assert_eq!(reopened.index_dir(), directory);
+    assert_eq!(
+        reopened
+            .find_symbol("first", Some("function"), Some("python"), &[])
+            .unwrap()
+            .hits
+            .len(),
+        1
+    );
+    assert_eq!(
+        search_disabled(&reopened, "hidden marker").hits[0].path,
+        ".hidden.txt"
+    );
+    assert_eq!(fs::read(directory.join("VERSION")).unwrap(), version);
+    drop(reopened);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn layout_fingerprint_drift_refuses_reads_until_existing_rebuild_policy_runs() {
+    let root = temp_dir("symbol-layout-drift");
+    let index = custom_symbol_index(&root);
+    let directory = index.index_dir().to_path_buf();
+    let options = fs::read(directory.join("options.json")).unwrap();
+    drop(index);
+    let prior = fs::read_to_string(directory.join("VERSION")).unwrap();
+    let drift = prior
+        .lines()
+        .map(|line| {
+            if line.starts_with("schema ") {
+                format!("schema {}", "0".repeat(64))
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(directory.join("VERSION"), &drift).unwrap();
+    let sentinel = directory.join("text/layout-sentinel");
+    fs::write(&sentinel, b"keep old layout").unwrap();
+    let reopened = Index::open(IndexLocation::Dir(directory.clone())).unwrap();
+    assert!(matches!(
+        reopened.find_symbol("first", None, None, &[]),
+        Err(Error::IncompatibleIndex { .. })
+    ));
+    assert!(matches!(
+        reopened.cat(&CatRef::Path("app.py".into()), 0),
+        Err(Error::IncompatibleIndex { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(directory.join("VERSION")).unwrap(),
+        drift
+    );
+    assert_eq!(fs::read(&sentinel).unwrap(), b"keep old layout");
+    let mut opts = reopened.saved_options();
+    opts.no_auto_rebuild = true;
+    assert!(matches!(
+        reopened.update(&opts),
+        Err(Error::IncompatibleIndex { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(directory.join("VERSION")).unwrap(),
+        drift
+    );
+    assert_eq!(fs::read(&sentinel).unwrap(), b"keep old layout");
+    assert_eq!(fs::read(directory.join("options.json")).unwrap(), options);
+    opts.no_auto_rebuild = false;
+    assert!(reopened.update(&opts).unwrap().rebuilt);
+    assert!(!sentinel.exists());
+    assert_eq!(fs::read(directory.join("options.json")).unwrap(), options);
+    assert_named_definition(&reopened, "app.py", "second", "function", 4);
+    assert_eq!(
+        search_disabled(&reopened, "hidden marker").hits[0].path,
+        ".hidden.txt"
+    );
+    drop(reopened);
+    fs::remove_dir_all(root).unwrap();
+}

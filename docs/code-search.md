@@ -108,7 +108,7 @@ If the scanner finds no definitions (a log, a JSON file, a YAML file), the file 
 
 Prose chunking is unchanged: blocks pack up to 512 tokens and never cross a page, a slide, or a heading.
 
-Code with symbols produces one chunk per symbol. A symbol over 512 tokens is split on blank lines inside it. Neighbours under about 8 tokens merge, so a run of one-line constants does not become a pile of tiny hits. Functions are left as their own hits.
+Code with symbols produces one chunk per symbol. A symbol over 512 tokens is split on blank lines inside it. Short pieces may merge only within the same original definition. Distinct definitions, including short functions and methods, keep their own symbol hits.
 
 The locator for those chunks is `Code`:
 

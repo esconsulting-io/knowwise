@@ -25,8 +25,8 @@ pub const CODE_TOKENIZER_ID: &str = "code-v1";
 pub const PATH_TOKENIZER_ID: &str = "path_v2";
 /// Bumped when the prose allowlist or the binary sniff changes.
 pub const ROUTING_VERSION: u32 = 1;
-/// Bumped when the symbol scanner's keyword tables change.
-pub const SCANNER_VERSION: u32 = 1;
+/// Bumped when symbol scanning or symbol chunk identities change.
+pub const SCANNER_VERSION: u32 = 2;
 pub const FIND_SCHEMA: &str = "knowwise.find/v1";
 pub const OUTLINE_SCHEMA: &str = "knowwise.outline/v1";
 pub const ROUTE_SCHEMA: &str = "knowwise.route/v1";
